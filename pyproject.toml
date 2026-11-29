@@ -1,7 +1,7 @@
 [project]
 name = "flight_risk"
 version = "1.0"
-dependencies = ["numpy", "scipy"]
+dependencies = ["numpy", "scipy", "pymavlink"]
 
 [tool.pydocstyle]
 convention = "numpy"
@@ -11,3 +11,20 @@ add-ignore = ["D104"]  # optional: ignore missing docstring in __init__
 [tool.pyright]
 venvPath = "."
 venv = ".venv"
+
+[dependency-groups]
+dev = [
+    "docformatter>=1.7.8",
+    "ruff>=0.15.22",
+]
+
+[tool.ruff]
+line-length = 88
+
+[tool.ruff.lint]
+extend-select = ["I"]
+
+[tool.docformatter]
+black = true
+wrap-summaries = 75
+wrap-descriptions = 75
