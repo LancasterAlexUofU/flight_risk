@@ -15,20 +15,18 @@ class PointTransformer:
         """
         self.pose_client = pose_client
         self.tf_b_s = tf_b_s
-        self.points_navigation = np.empty(0)
         self.tf_n_s: Tf
         self.update_current_pose()
-
-    def update_points_navigation(self, points_navigation: np.ndarray):
-        self.points_navigation = points_navigation
 
     def get_points_to_navigation_from_sensor(
         self, points_sensor: np.ndarray
     ) -> np.ndarray:
         return self.tf_n_s.apply(points_sensor)
 
-    def get_points_to_sensor_from_navigation(self) -> np.ndarray:
-        return self.tf_n_s.inv().apply(self.points_navigation)
+    def get_points_to_sensor_from_navigation(
+        self, points_navigation: np.ndarray
+    ) -> np.ndarray:
+        return self.tf_n_s.inv().apply(points_navigation)
 
     def set_current_pose(self, tf_n_s: Tf):
         """Sets the pose that coorelates with the time in which the sensor reading took place"""
