@@ -1,6 +1,7 @@
 import numpy as np
 from pymavlink import mavutil
-from scipy.spatial.transform import RigidTransform, Rotation
+from scipy.spatial.transform import RigidTransform as Tf
+from scipy.spatial.transform import Rotation
 
 
 class PoseClient:
@@ -60,7 +61,11 @@ class PoseClient:
             elif msg_type == "LOCAL_POSITION_NED":
                 self.translation_n_b = np.array([msg.x, msg.y, msg.z], dtype=np.float64)
 
-    def get_pose(self) -> RigidTransform:
+    def get_body_pose(self) -> Tf:
         """Return transformation matrix from Body (FRD) -> Local NED."""
         self.update()
-        return RigidTransform.from_components(self.translation_n_b, self.rotation_n_b)
+        return Tf.from_components(self.translation_n_b, self.rotation_n_b)
+
+    def get_sensor_pose(self, tf_b_s: Tf) -> Tf:
+        self.update()
+        return Tf.from_components(self.translation_n_b, self.rotation_n_b) * tf_b_s
