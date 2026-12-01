@@ -1,0 +1,23 @@
+In the Ardupilot folder:
+
+Tools/autotest/sim_vehicle.py \
+  -v ArduCopter \
+  -A "--serial5=sim:ld06" \
+  -l 51.8752066,14.6487840,54.15,0 \
+  --console \
+  --map
+
+Then, after launch, run:
+param set SERIAL5_PROTOCOL 11 
+param set PRX1_TYPE 16
+reboot
+
+To display the barriers on the map run type the following into the terminal:
+script /tmp/post-locations.scr
+
+To move drone:
+mode guided
+arm throttle
+takeoff 40
+
+Note: It can take time before the drone can be armed.
