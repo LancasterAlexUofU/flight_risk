@@ -5,7 +5,7 @@ from scipy.spatial.transform import Rotation
 
 
 class PoseClient:
-    def __init__(self, endpoint: str = "udp:127.0.0.1:14550", hz: float = 50.0):
+    def __init__(self, endpoint: str = "udp:127.0.0.1:14553", hz: float = 50.0):
         self.master: mavutil.mavfile = mavutil.mavlink_connection(endpoint)
         self.master.wait_heartbeat()
 
@@ -15,6 +15,15 @@ class PoseClient:
 
         # https://mavlink.io/en/messages/common.html#LOCAL_POSITION_NED
         self._set_msg_rate(mavutil.mavlink.MAVLINK_MSG_ID_LOCAL_POSITION_NED, hz)
+
+        self._set_msg_rate(
+            mavutil.mavlink.MAVLINK_MSG_ID_OBSTACLE_DISTANCE,
+            10,
+        )
+        self._set_msg_rate(
+            mavutil.mavlink.MAVLINK_MSG_ID_DISTANCE_SENSOR,
+            10,
+        )
 
         # `*_n_b` reads TO navigation frame FROM body frame
         self.translation_n_b = np.zeros(3, dtype=np.float64)
@@ -44,14 +53,19 @@ class PoseClient:
         """Drain queued MAVLink packets to refresh the latest translation
         and rotation."""
         while True:
-            msg = self.master.recv_match(
-                type=["ATTITUDE_QUATERNION", "LOCAL_POSITION_NED"],
-                blocking=False,
-            )
+            # msg = self.master.recv_match(
+            #     type=["ATTITUDE_QUATERNION", "LOCAL_POSITION_NED"],
+            #     blocking=False,
+            # )
+            msg = self.master.recv_match(blocking=False)
             if msg is None:
                 break
 
             msg_type = msg.get_type()
+
+            if msg.get_type() in {"OBSTACLE_DISTANCE", "DISTANCE_SENSOR"}:
+                print(msg.get_type(), msg.to_dict())
+
             if msg_type == "ATTITUDE_QUATERNION":
                 # Scipy expects `[x, y, z, w]`, while MAVLink return `[w, x, y, z]`
                 # Invert to get Body -> NED

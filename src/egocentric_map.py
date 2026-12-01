@@ -51,7 +51,7 @@ class EgocentricMap:
         self.points_navigation = np.empty((0, 3))
 
         if normal_sensor is None:
-            normal_sensor = np.ndarray([0, 0, 1])
+            normal_sensor = np.array([0, 0, 1])
         self.normal_sensor = normal_sensor
 
         self.normal_reference_ned: np.ndarray

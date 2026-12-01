@@ -1,17 +1,16 @@
 import numpy as np
 from scipy.spatial.transform import RigidTransform as Tf
-from scipy.spatial.transform import Rotation
 
 from get_pose import PoseClient
 
 
 class PointTransformer:
-    def __init__(self, pose_client: PoseClient, tf_b_s: Tf):
+    def __init__(self, tf_b_s: Tf, pose_client: PoseClient):
         """
         Parameters
         ----------
-        pose_client : Client used to get current pose of drove over MAVLink
         tf_b_s : The fixed transformation to the body frame from the sensor frame.
+        pose_client : Client used to get current pose of drove over MAVLink
         """
         self.pose_client = pose_client
         self.tf_b_s = tf_b_s
@@ -29,7 +28,8 @@ class PointTransformer:
         return self.tf_n_s.inv().apply(points_navigation)
 
     def set_current_pose(self, tf_n_s: Tf):
-        """Sets the pose that coorelates with the time in which the sensor reading took place"""
+        """Sets the pose that coorelates with the time in which the sensor
+        reading took place."""
         self.tf_n_s = tf_n_s
 
     def update_current_pose(self):
