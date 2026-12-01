@@ -21,3 +21,6 @@ arm throttle
 takeoff 40
 
 Note: It can take time before the drone can be armed.
+
+More information can be found at:
+https://docs.ardupilot.org/dev/docs/adding_simulated_devices.html
