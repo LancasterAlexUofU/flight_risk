@@ -1,7 +1,7 @@
 [project]
 name = "flight_risk"
 version = "1.0"
-dependencies = ["numpy", "scipy", "pymavlink"]
+dependencies = ["numpy", "scipy", "pymavlink", "matplotlib"]
 
 [tool.pydocstyle]
 convention = "numpy"
