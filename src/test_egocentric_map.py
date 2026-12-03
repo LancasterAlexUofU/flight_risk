@@ -25,22 +25,26 @@ if __name__ == "__main__":
     #     tf_b_s=Tf.identity(),
     # )
 
-    angles_history = deque(maxlen=800)
-    ranges_history = deque(maxlen=800)
+    current_angles_deg: list[float] = []
+    current_ranges_m: list[float] = []
+
+    display_angles_deg: np.ndarray | None = None
+    display_ranges_m: np.ndarray | None = None
+
+    previous_angle_deg: float | None = None
+    seen_first_wrap = False
 
     plt.ion()
 
     fig, ax = plt.subplots()
-    packet_count = 0
 
     raw_lidar_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     raw_lidar_socket.bind(("127.0.0.1", 14600))
     raw_lidar_socket.settimeout(0.5)
 
     start_time = time.monotonic()
-    packet_count = 0
 
-    while time.monotonic() - start_time < 30.0:
+    while time.monotonic() - start_time < 3000.0:
         try:
             packet, sender = raw_lidar_socket.recvfrom(1024)
         except TimeoutError:
@@ -50,21 +54,44 @@ if __name__ == "__main__":
         angles_deg, ranges_m, confidences = parse_ld06_packet(packet)
         valid = (ranges_m > 0.0) & (confidences > 0)
 
-        angles_history.extend(angles_deg[valid])
-        ranges_history.extend(ranges_m[valid])
+        completed_scan = False
 
-        packet_count += 1
+        # Add each valid measurement to the scan currently being assembled.
+        for angle_deg, range_m in zip(angles_deg[valid], ranges_m[valid]):
+            # LD06 angles normally increase. A large backwards jump means
+            # it wrapped from near 360 degrees back to near 0 degrees.
+            wrapped = (
+                previous_angle_deg is not None
+                and angle_deg < previous_angle_deg - 180.0
+            )
 
-        # Redraw only every few packets.
-        if packet_count % 5 != 0:
+            if wrapped:
+                if seen_first_wrap:
+                    # This is a complete revolution. Freeze it for display.
+                    display_angles_deg = np.asarray(current_angles_deg)
+                    display_ranges_m = np.asarray(current_ranges_m)
+                    completed_scan = True
+                else:
+                    # The program began halfway through a revolution.
+                    # Discard that partial first scan.
+                    seen_first_wrap = True
+
+                current_angles_deg.clear()
+                current_ranges_m.clear()
+
+            current_angles_deg.append(angle_deg)
+            current_ranges_m.append(range_m)
+            previous_angle_deg = angle_deg
+
+        # Do not show a partial scan. Redraw only after a full revolution.
+        if not completed_scan or display_angles_deg is None:
             continue
 
-        angles_rad = np.deg2rad(np.asarray(angles_history))
-        ranges_m = np.asarray(ranges_history)
+        angles_rad = np.deg2rad(display_angles_deg)
 
         # Body FRD: x forward, y right.
-        forward_m = ranges_m * np.cos(angles_rad)
-        right_m = ranges_m * np.sin(angles_rad)
+        forward_m = display_ranges_m * np.cos(angles_rad)
+        right_m = display_ranges_m * np.sin(angles_rad)
 
         ax.clear()
         ax.scatter(right_m, forward_m, s=4)
@@ -74,12 +101,12 @@ if __name__ == "__main__":
         ax.set_ylim(-12, 12)
         ax.set_xlabel("Right (m)")
         ax.set_ylabel("Forward (m)")
-        ax.set_title("Rolling raw LD06 scan")
+        ax.set_title("Current complete raw LD06 scan")
         ax.grid()
 
-        plt.pause(0.001)
-
-        # angles_deg, distances_m, confidences = parse_ld06_packet(packet)
+        plt.pause(
+            0.001
+        )  # angles_deg, distances_m, confidences = parse_ld06_packet(packet)
         #
         # print("angles:", angles_deg)
         # print("ranges:", distances_m)
