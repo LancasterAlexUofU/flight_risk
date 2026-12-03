@@ -11,6 +11,7 @@ import numpy as np
 from scipy.spatial.transform import RigidTransform as Tf
 
 from egocentric_map import EgocentricMap
+from extract_lidar_lines import extract_lidar_lines
 from get_pose import PoseClient
 from parse_ld06_packet import parse_ld06_packet
 
@@ -84,7 +85,7 @@ if __name__ == "__main__":
             previous_angle_deg = angle_deg
 
         # Do not show a partial scan. Redraw only after a full revolution.
-        if not completed_scan or display_angles_deg is None:
+        if not completed_scan or display_angles_deg is None or display_ranges_m is None:
             continue
 
         angles_rad = np.deg2rad(display_angles_deg)
@@ -95,6 +96,25 @@ if __name__ == "__main__":
 
         ax.clear()
         ax.scatter(right_m, forward_m, s=4)
+
+        lines = extract_lidar_lines(
+            angles_rad=angles_rad,
+            ranges_m=display_ranges_m,
+            distance_threshold_m=0.1,
+            max_adjacent_gap_m=3.0,
+        )
+
+        for line in lines:
+            start_forward_m, start_right_m = line.start
+            end_forward_m, end_right_m = line.end
+
+            ax.plot(
+                [start_right_m, end_right_m],
+                [start_forward_m, end_forward_m],
+                color="red",
+                linewidth=2,
+                zorder=3,
+            )
 
         ax.set_aspect("equal")
         ax.set_xlim(-12, 12)
