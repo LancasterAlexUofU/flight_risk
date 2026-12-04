@@ -1,7 +1,9 @@
 """Live LD06 demo: compare each scan with the pose-predicted global line map."""
 
+import csv
 import socket
-import time
+from datetime import UTC, datetime
+from pathlib import Path
 
 import matplotlib
 
@@ -13,7 +15,8 @@ from scipy.spatial.transform import RigidTransform as Tf
 
 from extract_lidar_lines import extract_lidar_lines
 from get_pose import PoseClient
-from line_map import HealthyScoreBaseline, LineMap
+from line_map import LineMap
+from motion_baseline import MotionConditionedBaseline
 from parse_ld06_packet import parse_ld06_packet
 
 
@@ -37,7 +40,11 @@ def _deskew_scan(
     """Move each packet's points into the sensor frame at scan midpoint."""
     angles_rad = np.deg2rad(angles_deg)
     points_sensor = np.column_stack(
-        [ranges_m * np.cos(angles_rad), ranges_m * np.sin(angles_rad), np.zeros_like(ranges_m)]
+        [
+            ranges_m * np.cos(angles_rad),
+            ranges_m * np.sin(angles_rad),
+            np.zeros_like(ranges_m),
+        ]
     )
     midpoint_pose = poses_n_s[len(poses_n_s) // 2]
     points_navigation = np.empty_like(points_sensor)
@@ -54,7 +61,7 @@ def _deskew_scan(
 if __name__ == "__main__":
     pose_client = PoseClient()
     line_map = LineMap()
-    baseline = HealthyScoreBaseline()
+    baseline = MotionConditionedBaseline()
     current_angles: list[float] = []
     current_ranges: list[float] = []
     current_poses: list[Tf] = []
@@ -63,8 +70,18 @@ if __name__ == "__main__":
     seen_wrap = False
     displayed = 0
     baseline_scans = 30
-    map_update_error_limit = 1.0
+    map_freeze_after_scans = 30
+    map_update_error_limit = 0.5
     plot_every_n_scans = 3
+    output_dir = Path(__file__).resolve().parents[1] / "data"
+    output_dir.mkdir(exist_ok=True)
+    baseline_path = output_dir / "line_error_baseline.json"
+    if baseline_path.exists():
+        baseline = MotionConditionedBaseline.load(baseline_path)
+        print(f"Loaded motion baseline from {baseline_path}", flush=True)
+    log_path = output_dir / (
+        f"line_motion_baseline_{datetime.now(UTC):%Y%m%dT%H%M%SZ}.csv"
+    )
 
     plt.ion()
     fig, (ax, score_ax) = plt.subplots(1, 2, figsize=(13, 6))
@@ -74,6 +91,37 @@ if __name__ == "__main__":
     lidar_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     lidar_socket.bind(("127.0.0.1", 14600))
     lidar_socket.settimeout(0.5)
+
+    log_file = log_path.open("w", newline="", encoding="utf-8")
+    phase_path = output_dir / "line_motion_phase.txt"
+    log = csv.DictWriter(
+        log_file,
+        fieldnames=[
+            "timestamp_utc",
+            "phase",
+            "scan",
+            "north_m",
+            "east_m",
+            "yaw_rad",
+            "speed_mps",
+            "yaw_rate_rad_s",
+            "raw_error",
+            "orientation_error_rad",
+            "offset_error_m",
+            "overlap_error",
+            "unmatched_fraction",
+            "predicted_lines",
+            "scan_lines",
+            "matched_lines",
+            "map_lines",
+            "baseline_bucket",
+            "baseline_samples",
+            "baseline_z",
+        ],
+    )
+    log.writeheader()
+    log_file.flush()
+    print(f"Writing scan motion/error data to {log_path}", flush=True)
 
     try:
         while True:
@@ -123,16 +171,63 @@ if __name__ == "__main__":
                 max_adjacent_gap_m=3.0,
             )
             score = line_map.compare(lines, tf_n_s)
-            if displayed < baseline_scans:
-                baseline.update(score.raw_error)
-            z = baseline.z_score(score.raw_error) if baseline.count else 0.0
+            speed_mps = float(np.linalg.norm(pose_client.velocity_ned[:2]))
+            yaw_rate_rad_s = pose_client.yaw_rate_rad_s
+            # Build and settle the four-wall map while stationary, then freeze
+            # it so motion-related pose error cannot smear the reference map.
+            if (
+                not baseline.pretrained
+                and 0 < displayed < baseline_scans
+                and len(score.matches) >= 3
+                and score.raw_error <= map_update_error_limit
+            ):
+                baseline.update(score.raw_error, speed_mps, yaw_rate_rad_s)
+            z = (
+                baseline.z_score(score.raw_error, speed_mps, yaw_rate_rad_s)
+                if len(score.predicted_sensor) >= 3
+                else None
+            )
             score_history.append(score.raw_error)
-            z_history.append(z)
+            z_history.append(z if z is not None else np.nan)
+            yaw = float(tf_n_s.rotation.as_euler("xyz")[2])
+            phase = (
+                phase_path.read_text(encoding="utf-8").strip()
+                if phase_path.exists()
+                else "unlabeled"
+            )
+            log.writerow(
+                {
+                    "timestamp_utc": datetime.now(UTC).isoformat(),
+                    "phase": phase,
+                    "scan": displayed,
+                    "north_m": float(tf_n_s.translation[0]),
+                    "east_m": float(tf_n_s.translation[1]),
+                    "yaw_rad": yaw,
+                    "speed_mps": speed_mps,
+                    "yaw_rate_rad_s": yaw_rate_rad_s,
+                    "raw_error": score.raw_error,
+                    "orientation_error_rad": score.orientation_error_rad,
+                    "offset_error_m": score.offset_error_m,
+                    "overlap_error": score.overlap_error,
+                    "unmatched_fraction": score.unmatched_fraction,
+                    "predicted_lines": len(score.predicted_sensor),
+                    "scan_lines": len(lines),
+                    "matched_lines": len(score.matches),
+                    "map_lines": len(line_map.lines_navigation),
+                    "baseline_bucket": baseline.bucket(speed_mps, yaw_rate_rad_s),
+                    "baseline_samples": baseline.count_for(speed_mps, yaw_rate_rad_s),
+                    "baseline_z": "" if z is None else z,
+                }
+            )
+            log_file.flush()
 
             # Score before integrating to avoid self-matches. Freeze learning on
             # scans that already look inconsistent with the map.
             map_line_count_before = len(line_map.lines_navigation)
-            if displayed == 0 or score.raw_error <= map_update_error_limit:
+            if displayed == 0 or (
+                displayed < map_freeze_after_scans
+                and score.raw_error <= map_update_error_limit
+            ):
                 line_map.integrate(lines, tf_n_s)
             if len(line_map.lines_navigation) > map_line_count_before:
                 yaw_deg = np.rad2deg(tf_n_s.rotation.as_euler("xyz")[2])
@@ -175,9 +270,15 @@ if __name__ == "__main__":
                 ax.set_ylim(-12, 12)
                 ax.set_xlabel("Right (m)")
                 ax.set_ylabel("Forward (m)")
+                if len(score.predicted_sensor) < 3:
+                    z_text = "map warming"
+                elif z is None:
+                    z_text = "motion bin untrained"
+                else:
+                    z_text = f"{z:.2f}"
                 ax.set_title(
                     f"Scan {displayed}: map lines {len(line_map.lines_navigation)}, "
-                    f"scan lines {len(lines)}, raw error {score.raw_error:.2f}, z {z:.2f}\n"
+                    f"scan lines {len(lines)}, raw error {score.raw_error:.2f}, z {z_text}\n"
                     f"orientation / 10° {score.orientation_error_rad:.2f}, "
                     f"offset / 0.15m {score.offset_error_m:.2f}, "
                     f"overlap error {score.overlap_error:.2f}, "
@@ -186,10 +287,13 @@ if __name__ == "__main__":
                 ax.grid()
                 score_ax.clear()
                 score_ax.plot(score_history, label="Raw discrepancy")
-                score_ax.plot(z_history, label="Healthy baseline z-score")
+                score_ax.plot(z_history, label="Motion-conditioned z-score")
                 score_ax.axhline(0.0, color="black", linewidth=0.7)
                 score_ax.axvline(
-                    baseline_scans, color="gray", linestyle="--", label="Baseline freeze"
+                    baseline_scans,
+                    color="gray",
+                    linestyle="--",
+                    label="Baseline freeze",
                 )
                 score_ax.set_xlabel("Completed scan")
                 score_ax.set_ylabel("Score")
@@ -198,3 +302,4 @@ if __name__ == "__main__":
                 plt.pause(0.001)
     finally:
         lidar_socket.close()
+        log_file.close()

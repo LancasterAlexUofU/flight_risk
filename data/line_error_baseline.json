@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "source": "line_motion_baseline_20261204T220901Z.csv",
+  "thresholds": {
+    "turn_rate_deg_s": 10.0,
+    "fast_turn_rate_deg_s": 45.0,
+    "fast_speed_m_s": 1.5,
+    "moving_speed_m_s": 0.3,
+    "minimum_samples": 15,
+    "minimum_std": 0.1
+  },
+  "bins": {
+    "fast_straight": {
+      "count": 30,
+      "mean": 1.4195982665244602,
+      "std": 0.4197744252409424
+    },
+    "fast_turn": {
+      "count": 73,
+      "mean": 1.2265004125907146,
+      "std": 0.5458194592066484
+    },
+    "slow_straight": {
+      "count": 193,
+      "mean": 0.8126609309064836,
+      "std": 0.24047712564843818
+    },
+    "slow_turn": {
+      "count": 71,
+      "mean": 0.5039187087132059,
+      "std": 0.2831793031481891
+    },
+    "stationary": {
+      "count": 3682,
+      "mean": 0.4454010086630363,
+      "std": 0.07629243941450732
+    }
+  }
+}

@@ -39,6 +39,8 @@ class PoseClient:
         # `*_n_b` reads TO navigation frame FROM body frame
         self.translation_n_b = np.zeros(3, dtype=np.float64)
         self.rotation_n_b = Rotation.identity()
+        self.velocity_ned = np.zeros(3, dtype=np.float64)
+        self.yaw_rate_rad_s = 0.0
 
     def _set_msg_rate(self, msg_id: int, hz: float):
         # Mavlink expects its frequencies in microseconds
@@ -77,12 +79,12 @@ class PoseClient:
             if msg_type == "ATTITUDE_QUATERNION":
                 # Scipy expects `[x, y, z, w]`, while MAVLink return `[w, x, y, z]`
                 # ATTITUDE_QUATERNION is already the Body FRD -> NED rotation.
-                self.rotation_n_b = Rotation.from_quat(
-                    [msg.q2, msg.q3, msg.q4, msg.q1]
-                )
+                self.rotation_n_b = Rotation.from_quat([msg.q2, msg.q3, msg.q4, msg.q1])
+                self.yaw_rate_rad_s = float(msg.yawspeed)
 
             elif msg_type == "LOCAL_POSITION_NED":
                 self.translation_n_b = np.array([msg.x, msg.y, msg.z], dtype=np.float64)
+                self.velocity_ned = np.array([msg.vx, msg.vy, msg.vz], dtype=np.float64)
 
     def get_body_pose(self) -> Tf:
         """Return transformation matrix from Body (FRD) -> Local NED."""

@@ -48,12 +48,20 @@ def _line_metrics(a: LineSegment, b: LineSegment) -> tuple[float, float, float, 
     midpoint_b = (b.start[:2] + b.end[:2]) / 2
     offset = abs(float(np.dot(midpoint_b - midpoint_a, normal)))
 
-    a_interval = sorted([float(np.dot(a.start[:2], direction)), float(np.dot(a.end[:2], direction))])
-    b_interval = sorted([float(np.dot(b.start[:2], direction)), float(np.dot(b.end[:2], direction))])
-    intersection = max(0.0, min(a_interval[1], b_interval[1]) - max(a_interval[0], b_interval[0]))
+    a_interval = sorted(
+        [float(np.dot(a.start[:2], direction)), float(np.dot(a.end[:2], direction))]
+    )
+    b_interval = sorted(
+        [float(np.dot(b.start[:2], direction)), float(np.dot(b.end[:2], direction))]
+    )
+    intersection = max(
+        0.0, min(a_interval[1], b_interval[1]) - max(a_interval[0], b_interval[0])
+    )
     union = max(a_interval[1], b_interval[1]) - min(a_interval[0], b_interval[0])
     overlap = intersection / union if union > 1e-9 else 0.0
-    gap = max(0.0, max(a_interval[0], b_interval[0]) - min(a_interval[1], b_interval[1]))
+    gap = max(
+        0.0, max(a_interval[0], b_interval[0]) - min(a_interval[1], b_interval[1])
+    )
     return _orientation_error(a, b), offset, overlap, gap
 
 
@@ -64,14 +72,18 @@ class LineMap:
     Input scan segments are in sensor-frame [forward, right] coordinates.
     """
 
-    def __init__(self, *, max_match_distance_m: float = 0.75,
-                 max_along_line_gap_m: float = 12.0,
-                 max_sensor_range_m: float = 12.0,
-                 max_orientation_error_rad: float = np.deg2rad(25),
-                 orientation_scale_rad: float = np.deg2rad(10),
-                 offset_scale_m: float = 0.15,
-                 overlap_weight: float = 1.0,
-                 unmatched_weight: float = 1.0):
+    def __init__(
+        self,
+        *,
+        max_match_distance_m: float = 0.75,
+        max_along_line_gap_m: float = 12.0,
+        max_sensor_range_m: float = 12.0,
+        max_orientation_error_rad: float = np.deg2rad(25),
+        orientation_scale_rad: float = np.deg2rad(10),
+        offset_scale_m: float = 0.15,
+        overlap_weight: float = 1.0,
+        unmatched_weight: float = 1.0,
+    ):
         self.lines_navigation: list[LineSegment] = []
         self.observations: list[int] = []
         self.max_match_distance_m = max_match_distance_m
@@ -89,11 +101,18 @@ class LineMap:
         if points.shape[1] == 2:
             points = np.column_stack([points, np.zeros(2)])
         endpoints = transform.apply(points)
-        return LineSegment(endpoints[0], endpoints[1], line.point_count, line.rms_error_m)
+        return LineSegment(
+            endpoints[0], endpoints[1], line.point_count, line.rms_error_m
+        )
 
     @staticmethod
     def _from_xy(line: LineSegment) -> LineSegment:
-        return LineSegment(np.asarray(line.start), np.asarray(line.end), line.point_count, line.rms_error_m)
+        return LineSegment(
+            np.asarray(line.start),
+            np.asarray(line.end),
+            line.point_count,
+            line.rms_error_m,
+        )
 
     @staticmethod
     def _merge_geometry(
@@ -110,23 +129,21 @@ class LineMap:
             incoming.start, incoming.end = incoming.end.copy(), incoming.start.copy()
 
         total_count = stored_count + incoming_count
-        direction = (
-            old_direction * stored_count + new_direction * incoming_count
-        )
+        direction = old_direction * stored_count + new_direction * incoming_count
         direction /= max(np.linalg.norm(direction), 1e-9)
 
         old_mid = (stored.start + stored.end) / 2
         new_mid = (incoming.start + incoming.end) / 2
-        midpoint = (
-            old_mid * stored_count + new_mid * incoming_count
-        ) / total_count
+        midpoint = (old_mid * stored_count + new_mid * incoming_count) / total_count
 
-        projections = np.array([
-            np.dot(stored.start[:2] - midpoint[:2], direction),
-            np.dot(stored.end[:2] - midpoint[:2], direction),
-            np.dot(incoming.start[:2] - midpoint[:2], direction),
-            np.dot(incoming.end[:2] - midpoint[:2], direction),
-        ])
+        projections = np.array(
+            [
+                np.dot(stored.start[:2] - midpoint[:2], direction),
+                np.dot(stored.end[:2] - midpoint[:2], direction),
+                np.dot(incoming.start[:2] - midpoint[:2], direction),
+                np.dot(incoming.end[:2] - midpoint[:2], direction),
+            ]
+        )
         stored.start = midpoint.copy()
         stored.end = midpoint.copy()
         stored.start[:2] += projections.min() * direction
@@ -207,10 +224,12 @@ class LineMap:
                     and offset <= self.max_match_distance_m
                     and along_gap <= self.max_along_line_gap_m
                 ):
-                    cost = (angle / self.orientation_scale_rad
-                            + offset / self.offset_scale_m
-                            + (1.0 - overlap)
-                            + along_gap / self.max_along_line_gap_m)
+                    cost = (
+                        angle / self.orientation_scale_rad
+                        + offset / self.offset_scale_m
+                        + (1.0 - overlap)
+                        + along_gap / self.max_along_line_gap_m
+                    )
                     candidates.append((cost, map_i, scan_i, angle, offset, overlap))
 
         matches: list[LineMatch] = []
@@ -224,7 +243,9 @@ class LineMap:
             matches.append(LineMatch(map_i, scan_i, angle, offset, overlap))
 
         total = max(len(predicted), len(scan_lines), 1)
-        unmatched_fraction = (len(predicted) + len(scan_lines) - 2 * len(matches)) / total
+        unmatched_fraction = (
+            len(predicted) + len(scan_lines) - 2 * len(matches)
+        ) / total
         if matches:
             angles = np.array([m.orientation_error_rad for m in matches])
             offsets = np.array([m.offset_error_m for m in matches])
@@ -235,24 +256,40 @@ class LineMap:
         else:
             orientation_error = offset_error = 0.0
             overlap_error = 0.0
-        raw_error = (orientation_error + offset_error + self.overlap_weight * overlap_error
-                     + self.unmatched_weight * unmatched_fraction)
-        return LineScanScore(raw_error, orientation_error, offset_error, overlap_error,
-                             unmatched_fraction, matches, predicted)
+        raw_error = (
+            orientation_error
+            + offset_error
+            + self.overlap_weight * overlap_error
+            + self.unmatched_weight * unmatched_fraction
+        )
+        return LineScanScore(
+            raw_error,
+            orientation_error,
+            offset_error,
+            overlap_error,
+            unmatched_fraction,
+            matches,
+            predicted,
+        )
 
     def integrate(self, scan_lines: list[LineSegment], tf_n_s: Tf) -> None:
         """Add unseen lines; average line geometry and union observed extents."""
         if not self.lines_navigation:
             for line in scan_lines:
-                self.lines_navigation.append(self._from_xy(self._transform_line(line, tf_n_s)))
+                self.lines_navigation.append(
+                    self._from_xy(self._transform_line(line, tf_n_s))
+                )
                 self.observations.append(1)
+            self._consolidate_map_lines()
             return
 
         # Reuse the same one-to-one geometric association used for scoring.
         score = self.compare(scan_lines, tf_n_s)
         matched_scan = set()
         for match in score.matches:
-            global_line = self._from_xy(self._transform_line(scan_lines[match.scan_index], tf_n_s))
+            global_line = self._from_xy(
+                self._transform_line(scan_lines[match.scan_index], tf_n_s)
+            )
             stored = self.lines_navigation[match.map_index]
             count = self.observations[match.map_index]
             self._merge_geometry(stored, global_line, count)
@@ -260,7 +297,9 @@ class LineMap:
             matched_scan.add(match.scan_index)
         for i, line in enumerate(scan_lines):
             if i not in matched_scan:
-                self.lines_navigation.append(self._from_xy(self._transform_line(line, tf_n_s)))
+                self.lines_navigation.append(
+                    self._from_xy(self._transform_line(line, tf_n_s))
+                )
                 self.observations.append(1)
         self._consolidate_map_lines()
 
