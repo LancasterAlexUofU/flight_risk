@@ -5,9 +5,20 @@ from scipy.spatial.transform import Rotation
 
 
 class PoseClient:
-    def __init__(self, endpoint: str = "udp:127.0.0.1:14553", hz: float = 50.0):
+    def __init__(
+        self,
+        endpoint: str = "udpin:127.0.0.1:14550",
+        hz: float = 50.0,
+        heartbeat_timeout_s: float = 10.0,
+    ):
         self.master: mavutil.mavfile = mavutil.mavlink_connection(endpoint)
-        self.master.wait_heartbeat()
+        heartbeat = self.master.wait_heartbeat(timeout=heartbeat_timeout_s)
+        if heartbeat is None:
+            raise TimeoutError(
+                f"No MAVLink heartbeat received from {endpoint!r} within "
+                f"{heartbeat_timeout_s:g} seconds. Start the vehicle/SITL "
+                "or pass the correct MAVLink endpoint."
+            )
 
         # pymavlink adds prefix MAVLINK_MSG_ID
         # https://mavlink.io/en/messages/common.html#ATTITUDE_QUATERNION
@@ -63,14 +74,12 @@ class PoseClient:
 
             msg_type = msg.get_type()
 
-            if msg.get_type() in {"OBSTACLE_DISTANCE", "DISTANCE_SENSOR"}:
-                print(msg.get_type(), msg.to_dict())
-
             if msg_type == "ATTITUDE_QUATERNION":
                 # Scipy expects `[x, y, z, w]`, while MAVLink return `[w, x, y, z]`
-                # Invert to get Body -> NED
-                rot_b_n = Rotation.from_quat([msg.q2, msg.q3, msg.q4, msg.q1])
-                self.rotation_n_b = rot_b_n.inv()
+                # ATTITUDE_QUATERNION is already the Body FRD -> NED rotation.
+                self.rotation_n_b = Rotation.from_quat(
+                    [msg.q2, msg.q3, msg.q4, msg.q1]
+                )
 
             elif msg_type == "LOCAL_POSITION_NED":
                 self.translation_n_b = np.array([msg.x, msg.y, msg.z], dtype=np.float64)

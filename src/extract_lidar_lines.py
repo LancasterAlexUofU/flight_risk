@@ -230,6 +230,19 @@ def extract_lidar_lines(
     if current_cluster:
         clusters.append(np.asarray(current_cluster))
 
+    # A 360-degree scan is circular: the last and first rays are adjacent.
+    # Join their clusters when the spatial gap says they belong to the same
+    # surface (commonly a wall crossing the 0/360-degree angle seam).
+    if (
+        len(clusters) > 1
+        and valid[0]
+        and valid[-1]
+        and max_adjacent_gap_m is not None
+        and np.linalg.norm(clusters[-1][-1] - clusters[0][0]) <= max_adjacent_gap_m
+    ):
+        seam_cluster = np.vstack([clusters[-1], clusters[0]])
+        clusters = [seam_cluster, *clusters[1:-1]]
+
     lines: list[LineSegment] = []
 
     for cluster in clusters:

@@ -16,15 +16,15 @@ from get_pose import PoseClient
 from parse_ld06_packet import parse_ld06_packet
 
 if __name__ == "__main__":
-    # pose_client = PoseClient()
-    #
-    # egocentric_map = EgocentricMap(
-    #     pose_client=pose_client,
-    #     max_sensor_range=12,
-    #     resolution=0.01,
-    #     acceptable_plane_tilt=5,
-    #     tf_b_s=Tf.identity(),
-    # )
+    pose_client = PoseClient()
+
+    egocentric_map = EgocentricMap(
+        pose_client=pose_client,
+        max_sensor_range=12,
+        resolution=0.01,
+        acceptable_plane_tilt=5,
+        tf_b_s=Tf.identity(),
+    )
 
     current_angles_deg: list[float] = []
     current_ranges_m: list[float] = []
