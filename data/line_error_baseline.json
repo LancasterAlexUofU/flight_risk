@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "source": "line_motion_baseline_20261204T220901Z.csv",
+  "source": "line_motion_baseline_20261205T212505Z.csv, line_motion_baseline_20261205T213852Z.csv, line_motion_baseline_20261205T214506Z.csv, line_motion_baseline_20261205T215144Z.csv, line_motion_baseline_20261205T215756Z.csv",
   "thresholds": {
     "turn_rate_deg_s": 10.0,
     "fast_turn_rate_deg_s": 45.0,
@@ -11,29 +11,29 @@
   },
   "bins": {
     "fast_straight": {
-      "count": 30,
-      "mean": 1.4195982665244602,
-      "std": 0.4197744252409424
+      "count": 278,
+      "mean": 2.1925340541985876,
+      "std": 0.7678845987235513
     },
     "fast_turn": {
-      "count": 73,
-      "mean": 1.2265004125907146,
-      "std": 0.5458194592066484
+      "count": 1518,
+      "mean": 2.0207025830216128,
+      "std": 0.6608932170316023
     },
     "slow_straight": {
-      "count": 193,
-      "mean": 0.8126609309064836,
-      "std": 0.24047712564843818
+      "count": 296,
+      "mean": 1.2571347552327223,
+      "std": 0.5445046882517152
     },
     "slow_turn": {
-      "count": 71,
-      "mean": 0.5039187087132059,
-      "std": 0.2831793031481891
+      "count": 537,
+      "mean": 1.5962957847375496,
+      "std": 0.790926454635326
     },
     "stationary": {
-      "count": 3682,
-      "mean": 0.4454010086630363,
-      "std": 0.07629243941450732
+      "count": 10000,
+      "mean": 0.41033220341199766,
+      "std": 0.1864014419404785
     }
   }
 }

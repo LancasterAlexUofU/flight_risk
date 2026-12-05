@@ -1,3 +1,5 @@
+import os
+
 import numpy as np
 from pymavlink import mavutil
 from scipy.spatial.transform import RigidTransform as Tf
@@ -7,10 +9,13 @@ from scipy.spatial.transform import Rotation
 class PoseClient:
     def __init__(
         self,
-        endpoint: str = "udpin:127.0.0.1:14550",
+        endpoint: str | None = None,
         hz: float = 50.0,
         heartbeat_timeout_s: float = 10.0,
     ):
+        endpoint = endpoint or os.environ.get(
+            "FLIGHT_RISK_MAVLINK_ENDPOINT", "udpin:127.0.0.1:14550"
+        )
         self.master: mavutil.mavfile = mavutil.mavlink_connection(endpoint)
         heartbeat = self.master.wait_heartbeat(timeout=heartbeat_timeout_s)
         if heartbeat is None:

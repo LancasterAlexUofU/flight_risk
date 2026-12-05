@@ -1,5 +1,6 @@
 """Live LD06 demo: compare each scan with the pose-predicted global line map."""
 
+import argparse
 import csv
 import socket
 from datetime import UTC, datetime
@@ -10,6 +11,7 @@ import matplotlib
 matplotlib.use("TkAgg")
 
 import matplotlib.pyplot as plt
+from matplotlib.colors import to_rgba
 import numpy as np
 from scipy.spatial.transform import RigidTransform as Tf
 
@@ -29,6 +31,22 @@ def _draw_lines(ax, lines, *, color, label):
             linewidth=2,
             label=label if i == 0 else None,
         )
+
+
+def _scan_colors(value: str) -> list[str]:
+    colors = [color.strip() for color in value.split(",")]
+    if not colors or any(not color for color in colors):
+        raise argparse.ArgumentTypeError("provide comma-separated Matplotlib colors")
+    for color in colors:
+        try:
+            rgba = to_rgba(color)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"invalid scan line color: {color}") from exc
+        if rgba == to_rgba("tab:blue"):
+            raise argparse.ArgumentTypeError(
+                "scan line colors cannot include tab:blue (predicted lines)"
+            )
+    return colors
 
 
 def _deskew_scan(
@@ -59,6 +77,18 @@ def _deskew_scan(
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--scan-line-colors",
+        type=_scan_colors,
+        default=_scan_colors(
+            "tab:orange,tab:green,tab:red,tab:purple,"
+            "tab:brown,tab:pink,tab:olive,tab:cyan"
+        ),
+        metavar="COLORS",
+        help="comma-separated Matplotlib colors, one per scan line (cycles if needed)",
+    )
+    args = parser.parse_args()
     pose_client = PoseClient()
     line_map = LineMap()
     baseline = MotionConditionedBaseline()
@@ -264,7 +294,13 @@ if __name__ == "__main__":
                     color="tab:blue",
                     label="Predicted map lines",
                 )
-                _draw_lines(ax, lines, color="tab:orange", label="Current scan lines")
+                for index, line in enumerate(lines):
+                    _draw_lines(
+                        ax,
+                        [line],
+                        color=args.scan_line_colors[index % len(args.scan_line_colors)],
+                        label="Current scan lines" if index == 0 else None,
+                    )
                 ax.set_aspect("equal")
                 ax.set_xlim(-12, 12)
                 ax.set_ylim(-12, 12)

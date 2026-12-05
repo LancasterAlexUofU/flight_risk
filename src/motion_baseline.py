@@ -76,23 +76,29 @@ class MotionConditionedBaseline:
     @classmethod
     def from_csv(cls, path: str | Path) -> "MotionConditionedBaseline":
         """Train from a labeled known-good scan log with a settled map."""
+        return cls.from_csvs([path])
+
+    @classmethod
+    def from_csvs(cls, paths: list[str | Path]) -> "MotionConditionedBaseline":
+        """Train from known-good scan logs with settled maps."""
         baseline = cls()
-        with Path(path).open(newline="", encoding="utf-8") as csv_file:
-            for row in csv.DictReader(csv_file):
-                try:
-                    if (
-                        int(row["scan"]) < 30
-                        or int(row["map_lines"]) == 0
-                        or int(row["matched_lines"]) < 3
-                    ):
+        for path in paths:
+            with Path(path).open(newline="", encoding="utf-8") as csv_file:
+                for row in csv.DictReader(csv_file):
+                    try:
+                        if (
+                            int(row["scan"]) < 30
+                            or int(row["map_lines"]) == 0
+                            or int(row["matched_lines"]) < 3
+                        ):
+                            continue
+                        baseline.update(
+                            float(row["raw_error"]),
+                            float(row["speed_mps"]),
+                            float(row["yaw_rate_rad_s"]),
+                        )
+                    except (KeyError, TypeError, ValueError):
                         continue
-                    baseline.update(
-                        float(row["raw_error"]),
-                        float(row["speed_mps"]),
-                        float(row["yaw_rate_rad_s"]),
-                    )
-                except (KeyError, TypeError, ValueError):
-                    continue
         baseline.pretrained = True
         return baseline
 

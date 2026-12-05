@@ -105,6 +105,7 @@ def _extract_cluster_lines(
     distance_threshold_m: float,
     min_points: int,
     min_length_m: float,
+    circular: bool = False,
 ) -> list[LineSegment]:
     """Split, merge, then TLS-refit one contiguous lidar cluster."""
     index_ranges = _recursive_split(
@@ -141,11 +142,21 @@ def _extract_cluster_lines(
 
     merged_ranges.append((current_start, current_end))
 
+    line_points = [points[start : end + 1] for start, end in merged_ranges]
+    if circular and len(line_points) > 1:
+        # The same wall may occupy both ends of a complete revolution.
+        seam_points = np.vstack([line_points[-1], line_points[0]])
+        seam_line = _fit_line_tls(seam_points)
+        seam_distances = _endpoint_distances(
+            seam_points, seam_line.start, seam_line.end
+        )
+        if np.max(seam_distances) <= distance_threshold_m:
+            line_points = [seam_points, *line_points[1:-1]]
+
     lines = []
 
-    for start_index, end_index in merged_ranges:
-        line_points = points[start_index : end_index + 1]
-        line = _fit_line_tls(line_points)
+    for segment_points in line_points:
+        line = _fit_line_tls(segment_points)
 
         line_length_m = np.linalg.norm(line.end - line.start)
 
@@ -233,19 +244,28 @@ def extract_lidar_lines(
     # A 360-degree scan is circular: the last and first rays are adjacent.
     # Join their clusters when the spatial gap says they belong to the same
     # surface (commonly a wall crossing the 0/360-degree angle seam).
-    if (
+    seam_connected = (
         len(clusters) > 1
         and valid[0]
         and valid[-1]
         and max_adjacent_gap_m is not None
         and np.linalg.norm(clusters[-1][-1] - clusters[0][0]) <= max_adjacent_gap_m
-    ):
+    )
+    if seam_connected:
         seam_cluster = np.vstack([clusters[-1], clusters[0]])
         clusters = [seam_cluster, *clusters[1:-1]]
 
+    single_circular_cluster = (
+        len(clusters) == 1
+        and valid[0]
+        and valid[-1]
+        and max_adjacent_gap_m is not None
+        and np.linalg.norm(clusters[0][-1] - clusters[0][0]) <= max_adjacent_gap_m
+    )
+
     lines: list[LineSegment] = []
 
-    for cluster in clusters:
+    for index, cluster in enumerate(clusters):
         if len(cluster) < min_points:
             continue
 
@@ -255,6 +275,7 @@ def extract_lidar_lines(
                 distance_threshold_m=distance_threshold_m,
                 min_points=min_points,
                 min_length_m=min_length_m,
+                circular=index == 0 and single_circular_cluster and not seam_connected,
             )
         )
 

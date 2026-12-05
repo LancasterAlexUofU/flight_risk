@@ -1,5 +1,5 @@
 ## Dependencies ##
 
 ```bash
-sudo apt install python3-tk
+sudo apt install python3.13-tk
 ```

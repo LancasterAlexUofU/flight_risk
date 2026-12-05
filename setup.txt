@@ -22,5 +22,11 @@ takeoff 40
 
 Note: It can take time before the drone can be armed.
 
+For unlimited battery:
+param set SIM_BATT_CAP_AH 0
+
+To rebuild ardupilot:
+./waf copter
+
 More information can be found at:
 https://docs.ardupilot.org/dev/docs/adding_simulated_devices.html

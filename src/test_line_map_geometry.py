@@ -20,6 +20,21 @@ class BoxLineMapTests(unittest.TestCase):
         (np.array([0.0, 1.0]), -10.0),
     )
 
+    def test_stationary_scan_has_one_segment_per_wall_across_angle_seam(self):
+        for yaw_deg in (0, 15, 30, 45, 60, 90, 135, 180):
+            with self.subTest(yaw_deg=yaw_deg):
+                angles = self.angles + np.deg2rad(yaw_deg)
+                directions = np.column_stack([np.cos(angles), np.sin(angles)])
+                with np.errstate(divide="ignore"):
+                    ranges = np.min(6.0 / np.abs(directions), axis=1)
+                lines = extract_lidar_lines(
+                    self.angles,
+                    ranges,
+                    distance_threshold_m=0.1,
+                    max_adjacent_gap_m=3.0,
+                )
+                self.assertEqual(len(lines), 4)
+
     def _simulate_scan(self, position: np.ndarray, yaw_rad: float):
         rotation = Rotation.from_euler("z", yaw_rad)
         pose = Tf.from_components(position, rotation)
