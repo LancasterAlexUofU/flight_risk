@@ -6,8 +6,7 @@ import numpy as np
 from scipy.spatial.transform import RigidTransform as Tf
 from scipy.spatial.transform import Rotation
 
-from extract_lidar_lines import extract_lidar_lines
-from extract_lidar_lines import LineSegment
+from extract_lidar_lines import LineSegment, extract_lidar_lines
 from line_map import LineMap
 
 
@@ -70,26 +69,20 @@ class BoxLineMapTests(unittest.TestCase):
         return peak_line_count, len(line_map.lines_navigation)
 
     def test_straight_flight_keeps_one_entry_per_wall(self):
-        poses = [
-            (np.array([-3.0 + i * 0.15, 0.0, 0.0]), 0.0)
-            for i in range(40)
-        ]
+        poses = [(np.array([-3.0 + i * 0.15, 0.0, 0.0]), 0.0) for i in range(40)]
         peak, final = self._run_trajectory(poses)
         self.assertEqual(peak, 4)
         self.assertEqual(final, 4)
 
     def test_full_turn_keeps_one_entry_per_wall(self):
-        poses = [
-            (np.zeros(3), i * 2.0 * np.pi / 72)
-            for i in range(72)
-        ]
+        poses = [(np.zeros(3), i * 2.0 * np.pi / 72) for i in range(72)]
         peak, final = self._run_trajectory(poses)
         self.assertEqual(peak, 4)
         self.assertEqual(final, 4)
 
     def test_slightly_shifted_fragments_of_one_wall_are_consolidated(self):
         line_map = LineMap()
-        line_map.lines_navigation = [
+        fragments = [
             LineSegment(
                 np.array([-5.0, 6.0, 0.0]),
                 np.array([5.0, 6.0, 0.0]),
@@ -103,12 +96,10 @@ class BoxLineMapTests(unittest.TestCase):
                 0.01,
             ),
         ]
-        line_map.observations = [3, 1]
-
-        line_map._consolidate_map_lines()
+        line_map.integrate(fragments, Tf.identity())
 
         self.assertEqual(len(line_map.lines_navigation), 1)
-        self.assertEqual(line_map.observations, [4])
+        self.assertEqual(line_map.observations, [1])
 
 
 if __name__ == "__main__":

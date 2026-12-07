@@ -1,0 +1,1 @@
+timestamp_utc,phase,scan,north_m,east_m,yaw_rad,speed_mps,yaw_rate_rad_s,raw_error,orientation_error_rad,offset_error_m,overlap_error,unmatched_fraction,predicted_lines,scan_lines,matched_lines,map_lines,verified_walls,learning_paused,wall_motion_confidence,wall_offset_rms_m,disagreement,sustained_disagreement,baseline_bucket,baseline_samples,baseline_z

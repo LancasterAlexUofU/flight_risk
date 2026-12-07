@@ -2,18 +2,20 @@
 
 import argparse
 import csv
+import gzip
+import json
 import socket
+from collections import deque
+from contextlib import ExitStack, closing
 from datetime import UTC, datetime
+from itertools import islice
 from pathlib import Path
 
 import matplotlib
-
-matplotlib.use("TkAgg")
-
-import matplotlib.pyplot as plt
-from matplotlib.colors import to_rgba
 import numpy as np
+from matplotlib.colors import to_rgba
 from scipy.spatial.transform import RigidTransform as Tf
+from scipy.spatial.transform import Rotation
 
 from extract_lidar_lines import extract_lidar_lines
 from get_pose import PoseClient
@@ -41,7 +43,9 @@ def _scan_colors(value: str) -> list[str]:
         try:
             rgba = to_rgba(color)
         except ValueError as exc:
-            raise argparse.ArgumentTypeError(f"invalid scan line color: {color}") from exc
+            raise argparse.ArgumentTypeError(
+                f"invalid scan line color: {color}"
+            ) from exc
         if rgba == to_rgba("tab:blue"):
             raise argparse.ArgumentTypeError(
                 "scan line colors cannot include tab:blue (predicted lines)"
@@ -72,8 +76,79 @@ def _deskew_scan(
     points_mid_sensor = midpoint_pose.inv().apply(points_navigation)
 
     corrected_ranges = np.linalg.norm(points_mid_sensor[:, :2], axis=1)
+    corrected_ranges[ranges_m <= 0] = 0.0
     corrected_angles = np.arctan2(points_mid_sensor[:, 1], points_mid_sensor[:, 0])
     return corrected_angles, corrected_ranges, midpoint_pose
+
+
+def _read_scans(path):
+    with gzip.open(path, "rt", encoding="utf-8") as stream:
+        for row in stream:
+            angles, ranges, pose, speed, yaw_rate = json.loads(row)
+            yield (
+                np.asarray(angles),
+                np.asarray(ranges),
+                Tf.from_matrix(pose),
+                speed,
+                yaw_rate,
+            )
+
+
+def _live_scans(scan_plane):
+    pose_client = PoseClient()
+    current_angles: list[float] = []
+    current_ranges: list[float] = []
+    current_poses: list[Tf] = []
+    current_pose_indices: list[int] = []
+    previous_angle = None
+    seen_wrap = False
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as lidar_socket:
+        lidar_socket.bind(("127.0.0.1", 14600))
+        lidar_socket.settimeout(0.5)
+        while True:
+            try:
+                packet, _ = lidar_socket.recvfrom(1024)
+            except TimeoutError:
+                print("Waiting for raw LD06 packets...")
+                continue
+            angles, ranges, confidences = parse_ld06_packet(packet)
+            packet_pose = pose_client.get_sensor_pose(Tf.identity())
+            if scan_plane == "horizontal":
+                # The custom SITL ray caster adds yaw to bearing, even when
+                # the aircraft pitches into a turn or accelerates.
+                forward = packet_pose.rotation.as_matrix()[:, 0]
+                heading = np.arctan2(forward[1], forward[0])
+                packet_pose = Tf.from_components(
+                    packet_pose.translation, Rotation.from_euler("z", heading)
+                )
+            packet_pose_index = None
+            for angle, distance in zip(angles, np.where(confidences > 0, ranges, 0.0)):
+                if previous_angle is not None and angle < previous_angle - 180.0:
+                    if seen_wrap:
+                        corrected = _deskew_scan(
+                            np.asarray(current_angles),
+                            np.asarray(current_ranges),
+                            current_poses,
+                            np.asarray(current_pose_indices),
+                        )
+                        yield (
+                            *corrected,
+                            float(np.linalg.norm(pose_client.velocity_ned[:2])),
+                            pose_client.yaw_rate_rad_s,
+                        )
+                    seen_wrap = True
+                    current_angles.clear()
+                    current_ranges.clear()
+                    current_poses.clear()
+                    current_pose_indices.clear()
+                    packet_pose_index = None
+                if packet_pose_index is None:
+                    packet_pose_index = len(current_poses)
+                    current_poses.append(packet_pose)
+                current_angles.append(float(angle))
+                current_ranges.append(float(distance))
+                current_pose_indices.append(packet_pose_index)
+                previous_angle = float(angle)
 
 
 if __name__ == "__main__":
@@ -88,40 +163,56 @@ if __name__ == "__main__":
         metavar="COLORS",
         help="comma-separated Matplotlib colors, one per scan line (cycles if needed)",
     )
+    parser.add_argument(
+        "--headless", action="store_true", help="log scans without opening a window"
+    )
+    parser.add_argument("--scans", type=int, help="exit after this many complete scans")
+    parser.add_argument(
+        "--output-dir", type=Path, default=Path(__file__).resolve().parents[1] / "data"
+    )
+    parser.add_argument(
+        "--baseline", type=Path, help="optional baseline trained with this mapper"
+    )
+    parser.add_argument(
+        "--scan-plane",
+        choices=("horizontal", "body"),
+        default="horizontal",
+        help="live rays follow yaw only (custom SITL) or the full sensor attitude",
+    )
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "--record", type=Path, help="save deskewed scans and poses to a new gzip file"
+    )
+    source.add_argument(
+        "--replay", type=Path, help="read a recorded flight without sockets or delays"
+    )
     args = parser.parse_args()
-    pose_client = PoseClient()
+    if args.scans is not None and args.scans < 1:
+        parser.error("--scans must be positive")
+    matplotlib.use("Agg" if args.headless else "TkAgg")
+    import matplotlib.pyplot as plt
+
     line_map = LineMap()
     baseline = MotionConditionedBaseline()
-    current_angles: list[float] = []
-    current_ranges: list[float] = []
-    current_poses: list[Tf] = []
-    current_pose_indices: list[int] = []
-    previous_angle = None
-    seen_wrap = False
     displayed = 0
     baseline_scans = 30
-    map_freeze_after_scans = 30
     map_update_error_limit = 0.5
     plot_every_n_scans = 3
-    output_dir = Path(__file__).resolve().parents[1] / "data"
-    output_dir.mkdir(exist_ok=True)
-    baseline_path = output_dir / "line_error_baseline.json"
-    if baseline_path.exists():
-        baseline = MotionConditionedBaseline.load(baseline_path)
-        print(f"Loaded motion baseline from {baseline_path}", flush=True)
+    output_dir = args.output_dir
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if args.baseline:
+        baseline = MotionConditionedBaseline.load(args.baseline)
+        print(f"Loaded motion baseline from {args.baseline}", flush=True)
     log_path = output_dir / (
-        f"line_motion_baseline_{datetime.now(UTC):%Y%m%dT%H%M%SZ}.csv"
+        f"line_motion_baseline_{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}.csv"
     )
 
-    plt.ion()
-    fig, (ax, score_ax) = plt.subplots(1, 2, figsize=(13, 6))
-    fig.tight_layout()
-    score_history: list[float] = []
-    z_history: list[float] = []
-    lidar_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    lidar_socket.bind(("127.0.0.1", 14600))
-    lidar_socket.settimeout(0.5)
-
+    if not args.headless:
+        plt.ion()
+        fig, (ax, score_ax) = plt.subplots(1, 2, figsize=(13, 6))
+        fig.tight_layout()
+    score_history = deque(maxlen=300)
+    disagreement_history = deque(maxlen=300)
     log_file = log_path.open("w", newline="", encoding="utf-8")
     phase_path = output_dir / "line_motion_phase.txt"
     log = csv.DictWriter(
@@ -144,6 +235,12 @@ if __name__ == "__main__":
             "scan_lines",
             "matched_lines",
             "map_lines",
+            "verified_walls",
+            "learning_paused",
+            "wall_motion_confidence",
+            "wall_offset_rms_m",
+            "disagreement",
+            "sustained_disagreement",
             "baseline_bucket",
             "baseline_samples",
             "baseline_z",
@@ -154,188 +251,168 @@ if __name__ == "__main__":
     print(f"Writing scan motion/error data to {log_path}", flush=True)
 
     try:
-        while True:
-            try:
-                packet, _ = lidar_socket.recvfrom(1024)
-            except TimeoutError:
-                print("Waiting for raw LD06 packets...")
-                continue
-            angles_deg, ranges_m, confidences = parse_ld06_packet(packet)
-            valid = (ranges_m > 0.0) & (confidences > 0)
-            packet_pose = pose_client.get_sensor_pose(Tf.identity())
-            completed = False
-            packet_pose_index: int | None = None
-            for angle, distance in zip(angles_deg[valid], ranges_m[valid]):
-                wrapped = previous_angle is not None and angle < previous_angle - 180.0
-                if wrapped:
-                    if seen_wrap:
-                        scan_angles = np.asarray(current_angles)
-                        scan_ranges = np.asarray(current_ranges)
-                        scan_poses = list(current_poses)
-                        scan_pose_indices = np.asarray(current_pose_indices)
-                        completed = True
-                    else:
-                        seen_wrap = True
-                    current_angles.clear()
-                    current_ranges.clear()
-                    current_poses.clear()
-                    current_pose_indices.clear()
-                    packet_pose_index = None
-                if packet_pose_index is None:
-                    current_poses.append(packet_pose)
-                    packet_pose_index = len(current_poses) - 1
-                current_angles.append(float(angle))
-                current_ranges.append(float(distance))
-                current_pose_indices.append(packet_pose_index)
-                previous_angle = float(angle)
-            if not completed:
-                continue
-
-            angles_rad, scan_ranges, tf_n_s = _deskew_scan(
-                scan_angles, scan_ranges, scan_poses, scan_pose_indices
-            )
-            lines = extract_lidar_lines(
-                angles_rad,
-                scan_ranges,
-                distance_threshold_m=0.1,
-                max_adjacent_gap_m=3.0,
-            )
-            score = line_map.compare(lines, tf_n_s)
-            speed_mps = float(np.linalg.norm(pose_client.velocity_ned[:2]))
-            yaw_rate_rad_s = pose_client.yaw_rate_rad_s
-            # Build and settle the four-wall map while stationary, then freeze
-            # it so motion-related pose error cannot smear the reference map.
-            if (
-                not baseline.pretrained
-                and 0 < displayed < baseline_scans
-                and len(score.matches) >= 3
-                and score.raw_error <= map_update_error_limit
-            ):
-                baseline.update(score.raw_error, speed_mps, yaw_rate_rad_s)
-            z = (
-                baseline.z_score(score.raw_error, speed_mps, yaw_rate_rad_s)
-                if len(score.predicted_sensor) >= 3
+        source = (
+            _read_scans(args.replay) if args.replay else _live_scans(args.scan_plane)
+        )
+        with ExitStack() as stack:
+            stack.enter_context(closing(source))
+            recording = (
+                stack.enter_context(gzip.open(args.record, "xt", encoding="utf-8"))
+                if args.record
                 else None
             )
-            score_history.append(score.raw_error)
-            z_history.append(z if z is not None else np.nan)
-            yaw = float(tf_n_s.rotation.as_euler("xyz")[2])
-            phase = (
-                phase_path.read_text(encoding="utf-8").strip()
-                if phase_path.exists()
-                else "unlabeled"
-            )
-            log.writerow(
-                {
-                    "timestamp_utc": datetime.now(UTC).isoformat(),
-                    "phase": phase,
-                    "scan": displayed,
-                    "north_m": float(tf_n_s.translation[0]),
-                    "east_m": float(tf_n_s.translation[1]),
-                    "yaw_rad": yaw,
-                    "speed_mps": speed_mps,
-                    "yaw_rate_rad_s": yaw_rate_rad_s,
-                    "raw_error": score.raw_error,
-                    "orientation_error_rad": score.orientation_error_rad,
-                    "offset_error_m": score.offset_error_m,
-                    "overlap_error": score.overlap_error,
-                    "unmatched_fraction": score.unmatched_fraction,
-                    "predicted_lines": len(score.predicted_sensor),
-                    "scan_lines": len(lines),
-                    "matched_lines": len(score.matches),
-                    "map_lines": len(line_map.lines_navigation),
-                    "baseline_bucket": baseline.bucket(speed_mps, yaw_rate_rad_s),
-                    "baseline_samples": baseline.count_for(speed_mps, yaw_rate_rad_s),
-                    "baseline_z": "" if z is None else z,
-                }
-            )
-            log_file.flush()
-
-            # Score before integrating to avoid self-matches. Freeze learning on
-            # scans that already look inconsistent with the map.
-            map_line_count_before = len(line_map.lines_navigation)
-            if displayed == 0 or (
-                displayed < map_freeze_after_scans
-                and score.raw_error <= map_update_error_limit
+            for angles_rad, scan_ranges, tf_n_s, speed_mps, yaw_rate_rad_s in islice(
+                source, args.scans
             ):
-                line_map.integrate(lines, tf_n_s)
-            if len(line_map.lines_navigation) > map_line_count_before:
-                yaw_deg = np.rad2deg(tf_n_s.rotation.as_euler("xyz")[2])
-                print(
-                    f"Map grew at scan {displayed}: "
-                    f"{map_line_count_before}->{len(line_map.lines_navigation)}, "
-                    f"pose=({tf_n_s.translation[0]:.2f}, {tf_n_s.translation[1]:.2f}, "
-                    f"yaw={yaw_deg:.1f}deg), error={score.raw_error:.2f}, "
-                    f"unmatched={score.unmatched_fraction:.2f}",
-                    flush=True,
-                )
-                for index, mapped in enumerate(line_map.lines_navigation):
-                    print(
-                        f"  map[{index}] "
-                        f"{mapped.start[:2].round(2).tolist()} -> "
-                        f"{mapped.end[:2].round(2).tolist()}",
-                        flush=True,
+                if recording:
+                    json.dump(
+                        [
+                            angles_rad.tolist(),
+                            scan_ranges.tolist(),
+                            tf_n_s.as_matrix().tolist(),
+                            speed_mps,
+                            yaw_rate_rad_s,
+                        ],
+                        recording,
                     )
-            displayed += 1
+                    recording.write("\n")
+                lines = extract_lidar_lines(
+                    angles_rad,
+                    scan_ranges,
+                    distance_threshold_m=0.1,
+                    max_adjacent_gap_m=0.35,
+                )
+                score = line_map.integrate(
+                    lines, tf_n_s, angles_rad=angles_rad, ranges_m=scan_ranges
+                )
+                # Retain the historical geometric-error diagnostic for CSV consumers.
+                if (
+                    not baseline.pretrained
+                    and 0 < displayed < baseline_scans
+                    and len(score.matches) >= 3
+                    and score.raw_error <= map_update_error_limit
+                ):
+                    baseline.update(score.raw_error, speed_mps, yaw_rate_rad_s)
+                z = (
+                    baseline.z_score(score.raw_error, speed_mps, yaw_rate_rad_s)
+                    if len(score.predicted_sensor) >= 3
+                    else None
+                )
+                score_history.append(score.raw_error)
+                disagreement_history.append(score.sustained_disagreement)
+                yaw = float(tf_n_s.rotation.as_euler("xyz")[2])
+                phase = (
+                    phase_path.read_text(encoding="utf-8").strip()
+                    if phase_path.exists()
+                    else "unlabeled"
+                )
+                log.writerow(
+                    {
+                        "timestamp_utc": datetime.now(UTC).isoformat(),
+                        "phase": phase,
+                        "scan": displayed,
+                        "north_m": float(tf_n_s.translation[0]),
+                        "east_m": float(tf_n_s.translation[1]),
+                        "yaw_rad": yaw,
+                        "speed_mps": speed_mps,
+                        "yaw_rate_rad_s": yaw_rate_rad_s,
+                        "raw_error": score.raw_error,
+                        "orientation_error_rad": score.orientation_error_rad,
+                        "offset_error_m": score.offset_error_m,
+                        "overlap_error": score.overlap_error,
+                        "unmatched_fraction": score.unmatched_fraction,
+                        "predicted_lines": len(score.predicted_sensor),
+                        "scan_lines": len(lines),
+                        "matched_lines": len(score.matches),
+                        "learning_paused": score.learning_paused,
+                        "wall_motion_confidence": " ".join(
+                            f"{t.id}={t.motion_confidence:.3f}" for t in line_map.tracks
+                        ),
+                        "wall_offset_rms_m": " ".join(
+                            f"{t.id}={np.sqrt(t.mean_squared_offset_m2):.3f}"
+                            for t in line_map.tracks
+                            if t.observations > 1
+                        ),
+                        "verified_walls": sum(
+                            t.verified_views >= 2 for t in line_map.tracks
+                        ),
+                        "disagreement": score.disagreement,
+                        "sustained_disagreement": score.sustained_disagreement,
+                        "map_lines": len(line_map.lines_navigation),
+                        "baseline_bucket": baseline.bucket(speed_mps, yaw_rate_rad_s),
+                        "baseline_samples": baseline.count_for(
+                            speed_mps, yaw_rate_rad_s
+                        ),
+                        "baseline_z": "" if z is None else z,
+                    }
+                )
+                log_file.flush()
 
-            if displayed % plot_every_n_scans == 0:
-                ax.clear()
-                if len(scan_ranges):
-                    ax.scatter(
-                        scan_ranges * np.sin(angles_rad),
-                        scan_ranges * np.cos(angles_rad),
-                        s=3,
-                        color="0.65",
-                        label="Current lidar points",
-                    )
-                _draw_lines(
-                    ax,
-                    score.predicted_sensor,
-                    color="tab:blue",
-                    label="Predicted map lines",
-                )
-                for index, line in enumerate(lines):
+                displayed += 1
+
+                if not args.headless and displayed % plot_every_n_scans == 0:
+                    ax.clear()
+                    if np.any(scan_ranges > 0):
+                        ax.scatter(
+                            scan_ranges[scan_ranges > 0]
+                            * np.sin(angles_rad[scan_ranges > 0]),
+                            scan_ranges[scan_ranges > 0]
+                            * np.cos(angles_rad[scan_ranges > 0]),
+                            s=3,
+                            color="0.65",
+                            label="Current lidar points",
+                        )
                     _draw_lines(
                         ax,
-                        [line],
-                        color=args.scan_line_colors[index % len(args.scan_line_colors)],
-                        label="Current scan lines" if index == 0 else None,
+                        score.predicted_sensor,
+                        color="tab:blue",
+                        label="Predicted map lines",
                     )
-                ax.set_aspect("equal")
-                ax.set_xlim(-12, 12)
-                ax.set_ylim(-12, 12)
-                ax.set_xlabel("Right (m)")
-                ax.set_ylabel("Forward (m)")
-                if len(score.predicted_sensor) < 3:
-                    z_text = "map warming"
-                elif z is None:
-                    z_text = "motion bin untrained"
-                else:
-                    z_text = f"{z:.2f}"
-                ax.set_title(
-                    f"Scan {displayed}: map lines {len(line_map.lines_navigation)}, "
-                    f"scan lines {len(lines)}, raw error {score.raw_error:.2f}, z {z_text}\n"
-                    f"orientation / 10° {score.orientation_error_rad:.2f}, "
-                    f"offset / 0.15m {score.offset_error_m:.2f}, "
-                    f"overlap error {score.overlap_error:.2f}, "
-                    f"unmatched {score.unmatched_fraction:.2f}"
-                )
-                ax.grid()
-                score_ax.clear()
-                score_ax.plot(score_history, label="Raw discrepancy")
-                score_ax.plot(z_history, label="Motion-conditioned z-score")
-                score_ax.axhline(0.0, color="black", linewidth=0.7)
-                score_ax.axvline(
-                    baseline_scans,
-                    color="gray",
-                    linestyle="--",
-                    label="Baseline freeze",
-                )
-                score_ax.set_xlabel("Completed scan")
-                score_ax.set_ylabel("Score")
-                score_ax.legend(loc="upper left")
-                score_ax.grid()
-                plt.pause(0.001)
+                    for index, line in enumerate(lines):
+                        _draw_lines(
+                            ax,
+                            [line],
+                            color=args.scan_line_colors[
+                                index % len(args.scan_line_colors)
+                            ],
+                            label="Current scan lines" if index == 0 else None,
+                        )
+                    ax.set_aspect("equal")
+                    ax.set_xlim(-12, 12)
+                    ax.set_ylim(-12, 12)
+                    ax.set_xlabel("Right (m)")
+                    ax.set_ylabel("Forward (m)")
+                    tracks_by_id = {track.id: track for track in line_map.tracks}
+                    for wall_id, predicted in zip(
+                        score.predicted_ids, score.predicted_sensor
+                    ):
+                        if wall_id in tracks_by_id:
+                            center = (predicted.start + predicted.end) / 2
+                            confidence = tracks_by_id[wall_id].motion_confidence
+                            ax.text(
+                                center[1], center[0], f"#{wall_id} {confidence:.0%}"
+                            )
+                    ax.set_title(
+                        f"Scan {displayed} · {len(line_map.tracks)} mapped walls\n"
+                        f"Motion evidence by wall · disagreement {score.sustained_disagreement:.2f}"
+                    )
+                    ax.grid()
+                    score_ax.clear()
+                    scan_numbers = range(
+                        displayed - len(score_history) + 1, displayed + 1
+                    )
+                    score_ax.plot(
+                        scan_numbers, score_history, label="Geometric discrepancy"
+                    )
+                    score_ax.plot(
+                        scan_numbers,
+                        disagreement_history,
+                        label="Sustained disagreement",
+                    )
+                    score_ax.set_xlabel("Completed scan")
+                    score_ax.set_ylabel("Score")
+                    score_ax.legend(loc="upper left")
+                    score_ax.grid()
+                    plt.pause(0.001)
     finally:
-        lidar_socket.close()
         log_file.close()
