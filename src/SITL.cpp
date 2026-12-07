@@ -18,6 +18,7 @@
 */
 
 #include "SITL.h"
+#include "SITL_ObstacleMaps.h"
 
 #if AP_SIM_ENABLED
 
@@ -1820,6 +1821,7 @@ float SIM::measure_distance_at_angle_bf(const Location &location, float angle) c
     if (count == 0) {
         unlink("/tmp/rayfile.scr");
         unlink("/tmp/intersectionsfile.scr");
+        unlink("/tmp/post-locations.scr");
     }
 
     count++;
@@ -1906,31 +1908,28 @@ float SIM::measure_distance_at_angle_bf(const Location &location, float angle) c
 //     }
     float min_dist_cm = 1000000.0f;
 
-    // Coordinates are centimetres in local N/E coordinates, relative to
-    // post_origin.  x = North, y = East.
-    struct Wall {
-        Vector2f start_offset_cm;
-        Vector2f end_offset_cm;
-    };
-
-    // A 12 m x 12 m square room, centered on post_origin.
-    const Wall walls[] = {
-        {{-600.0f, -600.0f}, {-600.0f,  600.0f}},  // west wall
-        {{-600.0f,  600.0f}, { 600.0f,  600.0f}},  // north wall
-        {{ 600.0f,  600.0f}, { 600.0f, -600.0f}},  // east wall
-        {{ 600.0f, -600.0f}, {-600.0f, -600.0f}},  // south wall
-    };
+    const SITLObstacleMaps::Map &obstacle_map =
+        SITLObstacleMaps::selected_map();
 
     #if CONFIG_HAL_BOARD == HAL_BOARD_SITL
     // Write a MAVProxy script that visually approximates each wall
     // with overlapping small circles.
     if (postfile != nullptr) {
+        // Obstacles are stored on MAVProxy's layer 3. Clear old circles so
+        // switching layouts does not leave the previous map visible.
+        ::fprintf(postfile, "map clear\n");
+
         constexpr float display_step_cm = 20.0f;
         constexpr float display_radius_m = 0.11f;
 
-        for (const Wall &wall : walls) {
+        for (unsigned int wall_index = 0;
+             wall_index < obstacle_map.wall_count;
+             wall_index++) {
+            const SITLObstacleMaps::Wall &wall =
+                obstacle_map.walls[wall_index];
             const Vector2f wall_delta =
-                wall.end_offset_cm - wall.start_offset_cm;
+                Vector2f(wall.end_north_cm, wall.end_east_cm) -
+                Vector2f(wall.start_north_cm, wall.start_east_cm);
 
             const uint16_t point_count =
                 MAX(1, (uint16_t)ceilf(wall_delta.length() / display_step_cm));
@@ -1938,7 +1937,8 @@ float SIM::measure_distance_at_angle_bf(const Location &location, float angle) c
             for (uint16_t i = 0; i <= point_count; i++) {
                 const float fraction = (float)i / point_count;
                 const Vector2f offset_cm =
-                    wall.start_offset_cm + wall_delta * fraction;
+                    Vector2f(wall.start_north_cm, wall.start_east_cm) +
+                    wall_delta * fraction;
 
                 Location display_location = post_origin;
                 display_location.offset(
@@ -1963,11 +1963,17 @@ float SIM::measure_distance_at_angle_bf(const Location &location, float angle) c
         return 0.0f;
     }
 
-    for (const Wall &wall : walls) {
+    for (unsigned int wall_index = 0;
+         wall_index < obstacle_map.wall_count;
+         wall_index++) {
+        const SITLObstacleMaps::Wall &wall =
+            obstacle_map.walls[wall_index];
         const Vector2f wall_start_cm =
-            map_origin_cm + wall.start_offset_cm;
+            map_origin_cm +
+            Vector2f(wall.start_north_cm, wall.start_east_cm);
         const Vector2f wall_end_cm =
-            map_origin_cm + wall.end_offset_cm;
+            map_origin_cm +
+            Vector2f(wall.end_north_cm, wall.end_east_cm);
 
         Vector2f intersection_point_cm;
         if (Vector2f::segment_intersection(

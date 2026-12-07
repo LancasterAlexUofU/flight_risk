@@ -1,11 +1,22 @@
 In the Ardupilot folder:
 
-Tools/autotest/sim_vehicle.py \
+Choose a layout when starting SITL. The default is `box`; use `city-1` for the
+asymmetric city layout:
+
+```bash
+SITL_OBSTACLE_MAP=city-1 Tools/autotest/sim_vehicle.py \
   -v ArduCopter \
   -A "--serial5=sim:ld06" \
   -l 51.8752066,14.6487840,54.15,0 \
   --console \
   --map
+```
+
+Omit `SITL_OBSTACLE_MAP=city-1` (or set it to `box`) to use the square room.
+
+To try these changes, copy `src/SITL.cpp` and `src/SITL_ObstacleMaps.h` into
+`libraries/SITL/` in the ArduPilot checkout, replacing its `SITL.cpp`, then
+rebuild with `./waf copter`. Keep a copy of any local ArduPilot changes first.
 
 Then, after launch, run:
 param set SERIAL5_PROTOCOL 11 
