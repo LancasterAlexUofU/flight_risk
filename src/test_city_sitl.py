@@ -130,6 +130,11 @@ def evaluate(folder):
             "north": position[0],
             "east": position[1],
             "speed": speed,
+            "heading_deg": np.rad2deg(
+                np.arctan2(
+                    pose.rotation.as_matrix()[1, 0], pose.rotation.as_matrix()[0, 0]
+                )
+            ),
             "yaw_deg_s": abs(np.rad2deg(rate)),
             "rays": len(angles),
             "tracks": len(points),
@@ -210,6 +215,49 @@ def evaluate(folder):
         "healthy_learning_paused_at_most_1pct": result["paused_scans"]
         <= 0.01 * len(rows),
     }
+    if meta["scenario"] == "maneuvers":
+
+        def phase_rows(name):
+            return [r for r in rows if r["phase"] == name]
+
+        checks["flight_coverage"] = (
+            result["distance_m"] >= 60 and result["simulated_seconds"] >= 100
+        )
+        turns = phase_rows("slow-turn")
+        checks["slow_turn"] = sum(10 <= r["yaw_deg_s"] <= 22 for r in turns) >= 120
+        for cycle in (1, 2):
+            approach = phase_rows(f"approach-{cycle}")
+            retreat = phase_rows(f"back-away-{cycle}")
+            checks[f"wall_pass_{cycle}"] = bool(
+                approach
+                and retreat
+                and approach[-1]["north"] - approach[0]["north"] > 2.4
+                and retreat[0]["north"] - retreat[-1]["north"] > 2.4
+                and all(abs(r["heading_deg"]) < 10 for r in approach + retreat)
+            )
+        for leg, target in {
+            "east": (1, 11),
+            "north": (12, 11),
+            "west": (12, 0),
+            "south": (1, 0),
+        }.items():
+            leg_rows = phase_rows(f"lap-{leg}")
+            checks[f"lap_{leg}"] = bool(
+                leg_rows
+                and np.hypot(
+                    leg_rows[-1]["north"] - target[0], leg_rows[-1]["east"] - target[1]
+                )
+                < 1
+                and any(
+                    r["speed"] > 1
+                    and (
+                        r["yaw_deg_s"] > 10
+                        if leg in ("north", "south")
+                        else r["yaw_deg_s"] < 5
+                    )
+                    for r in leg_rows
+                )
+            )
     if meta["scenario"] == "outside":
         for phase in ("initial", "far"):
             hold = [r for r in rows if r["phase"] == phase][-24:]

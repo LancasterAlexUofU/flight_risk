@@ -29,6 +29,9 @@ class LineScanScore:
     predicted_sensor: list[LineSegment]
 
     # Stable IDs and ray evidence refer to the map before this scan.
+    merged_wall_ids: list[int] = field(default_factory=list, init=False)
+    unexplained_fraction: float = field(default=0.0, init=False)
+    fragments: list[LineMatch] = field(default_factory=list)
     predicted_ids: list[int] = field(default_factory=list)
     contradicted_ids: set[int] = field(default_factory=set)
     supported_ids: set[int] = field(default_factory=set)
@@ -158,6 +161,8 @@ class LineMap:
         self.tracks: list[WallTrack] = []
         self.max_tracks = max_tracks
         self.scan_number = 0
+        self.distinct_pairs: set[tuple[int, int]] = set()
+        self.pending: list[tuple[int, LineSegment]] = []
         self.next_id = 0
         self.sustained_disagreement = 0.0
         self.max_match_distance_m = max_match_distance_m
@@ -316,14 +321,35 @@ class LineMap:
                 LineMatch(map_i, scan_i, angle, offset, overlap, self.tracks[map_i].id)
             )
 
+        primary = {m.map_index: scan_lines[m.scan_index] for m in matches}
+        fragments = []
+        for _, map_i, scan_i, angle, offset, overlap in sorted(candidates):
+            if scan_i in used_scan or overlap < 0.5:
+                continue
+            # A gap between two returns is already explained when the stored
+            # wall spans it. Compare the two current fits for lateral separation.
+            relative_angle, lateral, _, _ = _line_metrics(
+                primary[map_i], scan_lines[scan_i]
+            )
+            if relative_angle <= np.deg2rad(8) and lateral <= min(
+                0.18, self.max_match_distance_m
+            ):
+                fragments.append(
+                    LineMatch(
+                        map_i, scan_i, angle, offset, overlap, self.tracks[map_i].id
+                    )
+                )
+                used_scan.add(scan_i)
+
         total = max(len(predicted) + len(scan_lines), 1)
         unmatched_fraction = (
-            len(predicted) + len(scan_lines) - 2 * len(matches)
+            len(predicted) + len(scan_lines) - 2 * len(matches) - len(fragments)
         ) / total
-        if matches:
-            angles = np.array([m.orientation_error_rad for m in matches])
-            offsets = np.array([m.offset_error_m for m in matches])
-            overlaps = np.array([m.overlap_fraction for m in matches])
+        associated = matches + fragments
+        if associated:
+            angles = np.array([m.orientation_error_rad for m in associated])
+            offsets = np.array([m.offset_error_m for m in associated])
+            overlaps = np.array([m.overlap_fraction for m in associated])
             orientation_error = float(np.mean(angles))
             offset_error = float(np.mean(offsets))
             overlap_error = float(np.mean(1.0 - overlaps))
@@ -344,8 +370,12 @@ class LineMap:
             unmatched_fraction,
             matches,
             predicted,
+            fragments,
         )
 
+        score.unexplained_fraction = (len(scan_lines) - len(used_scan)) / max(
+            len(scan_lines), 1
+        )
         score.predicted_ids = [self.tracks[i].id for i, _ in indexed_predictions]
         if (angles_rad is None) != (ranges_m is None):
             raise ValueError("provide both angles_rad and ranges_m")
@@ -438,6 +468,67 @@ class LineMap:
             return -1
         return 0
 
+    def _merge_overlapping_tracks(self, score, same_scan):
+        """Keep the older ID when both fitted walls explain the same span."""
+        kept = []
+        live = {t.id for t in self.tracks}
+        self.distinct_pairs = {
+            (a, b) for a, b in self.distinct_pairs if a in live and b in live
+        }
+        for track in self.tracks:
+            for prior in kept:
+                if max(track.last_seen, prior.last_seen) != self.scan_number:
+                    continue
+                pair = (prior.id, track.id)
+                if prior.id in same_scan and track.id in same_scan:
+                    _, separation, shared, _ = _line_metrics(
+                        same_scan[prior.id], same_scan[track.id]
+                    )
+                    if (
+                        shared > 0.25
+                        and separation > 0.18
+                        and _line_metrics(same_scan[track.id], same_scan[prior.id])[1]
+                        > 0.18
+                    ):
+                        self.distinct_pairs.add(pair)
+                if pair in self.distinct_pairs:
+                    continue
+                angle, offset, overlap, _ = _line_metrics(prior.line, track.line)
+                if (
+                    angle > np.deg2rad(6)
+                    or offset > min(0.6, self.max_match_distance_m)
+                    or overlap < 0.45
+                ):
+                    continue
+                # Check the offset from both directions for long skewed fragments.
+                if _line_metrics(track.line, prior.line)[1] > min(
+                    0.6, self.max_match_distance_m
+                ):
+                    continue
+                self._merge_geometry(
+                    prior.line,
+                    track.line,
+                    min(prior.observations, 50),
+                    min(track.observations, 50),
+                )
+                if track.verified_views > prior.verified_views:
+                    prior.anchor_pose, prior.anchor_sensor = (
+                        track.anchor_pose,
+                        track.anchor_sensor,
+                    )
+                    prior.verified_views = track.verified_views
+                prior.observations = max(prior.observations, track.observations)
+                prior.last_seen = max(prior.last_seen, track.last_seen)
+                for a, b in tuple(self.distinct_pairs):
+                    if track.id in (a, b):
+                        other = b if a == track.id else a
+                        self.distinct_pairs.add(tuple(sorted((prior.id, other))))
+                score.merged_wall_ids.append(track.id)
+                break
+            else:
+                kept.append(track)
+        self.tracks = kept
+
     def integrate(
         self, scan_lines, tf_n_s, *, angles_rad=None, ranges_m=None
     ) -> LineScanScore:
@@ -484,12 +575,20 @@ class LineMap:
             track.observations += 1
             track.last_seen = self.scan_number
 
+        for fragment in score.fragments:
+            track = self.tracks[fragment.map_index]
+            if track.id in same_scan:
+                world = self._transform_line(scan_lines[fragment.scan_index], tf_n_s)
+                self._merge_geometry(track.line, world, min(track.observations, 50))
         self.tracks = [
             t
             for t in self.tracks
             if t.contradictions < (6 if t.verified_views >= 2 else 3)
         ]
-        used = {m.scan_index for m in score.matches}
+        self.pending = [
+            (n, wall) for n, wall in self.pending if self.scan_number - n <= 3
+        ]
+        used = {m.scan_index for m in score.matches + score.fragments}
         for i, observed in enumerate(scan_lines):
             if i in used:
                 continue
@@ -507,6 +606,33 @@ class LineMap:
                     self._merge_geometry(track.line, world, min(track.observations, 50))
                     break
             else:
+                # Give an ambiguous displaced return another revolution to
+                # repeat before allocating an ID next to an existing wall.
+                ambiguous = False
+                for track in self.tracks:
+                    angle, offset, overlap, _ = _line_metrics(track.line, world)
+                    if (
+                        angle < np.deg2rad(12)
+                        and overlap >= 0.45
+                        and offset < 1.5 * self.max_match_distance_m
+                    ):
+                        ambiguous = True
+                        break
+                if ambiguous:
+                    for j, (seen, pending) in enumerate(self.pending):
+                        angle, offset, overlap, _ = _line_metrics(pending, world)
+                        if (
+                            seen < self.scan_number
+                            and angle < np.deg2rad(8)
+                            and offset < 0.2
+                            and overlap >= 0.45
+                        ):
+                            self.pending.pop(j)
+                            break
+                    else:
+                        if len(self.pending) < self.max_tracks:
+                            self.pending.append((self.scan_number, world))
+                        continue
                 if len(self.tracks) >= self.max_tracks:
                     stale = [
                         t
@@ -528,6 +654,7 @@ class LineMap:
                 )
                 same_scan[self.next_id] = observed
                 self.next_id += 1
+        self._merge_overlapping_tracks(score, same_scan)
         return score
 
 

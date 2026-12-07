@@ -1,4 +1,5 @@
-"""Live LD06 demo: compare each scan with the pose-predicted global line map."""
+"""Live LD06 demo: compare each scan with the pose-predicted global line
+map."""
 
 import argparse
 import csv
@@ -179,6 +180,18 @@ if __name__ == "__main__":
         default="horizontal",
         help="live rays follow yaw only (custom SITL) or the full sensor attitude",
     )
+    parser.add_argument(
+        "--video",
+        type=Path,
+        metavar="FILE.mp4",
+        help="save the visualization as an MP4 video",
+    )
+    parser.add_argument(
+        "--video-fps",
+        type=int,
+        default=10,
+        help="frames per second for --video (default: 10)",
+    )
     source = parser.add_mutually_exclusive_group()
     source.add_argument(
         "--record", type=Path, help="save deskewed scans and poses to a new gzip file"
@@ -187,10 +200,24 @@ if __name__ == "__main__":
         "--replay", type=Path, help="read a recorded flight without sockets or delays"
     )
     args = parser.parse_args()
+
     if args.scans is not None and args.scans < 1:
         parser.error("--scans must be positive")
-    matplotlib.use("Agg" if args.headless else "TkAgg")
+    if args.video_fps < 1:
+        parser.error("--video-fps must be positive")
+
+    # A video still needs a figure, but --headless prevents a GUI window.
+    show_plot = not args.headless
+    render_plot = show_plot or args.video is not None
+
+    matplotlib.use("Agg" if not show_plot else "TkAgg")
     import matplotlib.pyplot as plt
+    from matplotlib.animation import FFMpegWriter
+
+    if args.video and not FFMpegWriter.isAvailable():
+        parser.error(
+            "FFmpeg is required for --video. Install it with: sudo apt install ffmpeg"
+        )
 
     line_map = LineMap()
     baseline = MotionConditionedBaseline()
@@ -200,17 +227,21 @@ if __name__ == "__main__":
     plot_every_n_scans = 3
     output_dir = args.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
+
     if args.baseline:
         baseline = MotionConditionedBaseline.load(args.baseline)
         print(f"Loaded motion baseline from {args.baseline}", flush=True)
+
     log_path = output_dir / (
         f"line_motion_baseline_{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}.csv"
     )
 
-    if not args.headless:
-        plt.ion()
+    if render_plot:
+        if show_plot:
+            plt.ion()
         fig, (ax, score_ax) = plt.subplots(1, 2, figsize=(13, 6))
         fig.tight_layout()
+
     score_history = deque(maxlen=300)
     disagreement_history = deque(maxlen=300)
     log_file = log_path.open("w", newline="", encoding="utf-8")
@@ -234,6 +265,9 @@ if __name__ == "__main__":
             "predicted_lines",
             "scan_lines",
             "matched_lines",
+            "unexplained_scan_fraction",
+            "merged_wall_ids",
+            "pending_segments",
             "map_lines",
             "verified_walls",
             "learning_paused",
@@ -254,13 +288,26 @@ if __name__ == "__main__":
         source = (
             _read_scans(args.replay) if args.replay else _live_scans(args.scan_plane)
         )
+
         with ExitStack() as stack:
             stack.enter_context(closing(source))
+
             recording = (
                 stack.enter_context(gzip.open(args.record, "xt", encoding="utf-8"))
                 if args.record
                 else None
             )
+
+            video_writer = None
+            if args.video:
+                args.video.parent.mkdir(parents=True, exist_ok=True)
+                video_writer = FFMpegWriter(
+                    fps=args.video_fps,
+                    metadata={"title": "Line-map replay"},
+                )
+                stack.enter_context(video_writer.saving(fig, str(args.video), dpi=120))
+                print(f"Writing video to {args.video}", flush=True)
+
             for angles_rad, scan_ranges, tf_n_s, speed_mps, yaw_rate_rad_s in islice(
                 source, args.scans
             ):
@@ -276,6 +323,7 @@ if __name__ == "__main__":
                         recording,
                     )
                     recording.write("\n")
+
                 lines = extract_lidar_lines(
                     angles_rad,
                     scan_ranges,
@@ -285,6 +333,7 @@ if __name__ == "__main__":
                 score = line_map.integrate(
                     lines, tf_n_s, angles_rad=angles_rad, ranges_m=scan_ranges
                 )
+
                 # Retain the historical geometric-error diagnostic for CSV consumers.
                 if (
                     not baseline.pretrained
@@ -293,6 +342,7 @@ if __name__ == "__main__":
                     and score.raw_error <= map_update_error_limit
                 ):
                     baseline.update(score.raw_error, speed_mps, yaw_rate_rad_s)
+
                 z = (
                     baseline.z_score(score.raw_error, speed_mps, yaw_rate_rad_s)
                     if len(score.predicted_sensor) >= 3
@@ -306,6 +356,7 @@ if __name__ == "__main__":
                     if phase_path.exists()
                     else "unlabeled"
                 )
+
                 log.writerow(
                     {
                         "timestamp_utc": datetime.now(UTC).isoformat(),
@@ -323,7 +374,10 @@ if __name__ == "__main__":
                         "unmatched_fraction": score.unmatched_fraction,
                         "predicted_lines": len(score.predicted_sensor),
                         "scan_lines": len(lines),
-                        "matched_lines": len(score.matches),
+                        "matched_lines": len(score.matches) + len(score.fragments),
+                        "unexplained_scan_fraction": score.unexplained_fraction,
+                        "merged_wall_ids": " ".join(map(str, score.merged_wall_ids)),
+                        "pending_segments": len(line_map.pending),
                         "learning_paused": score.learning_paused,
                         "wall_motion_confidence": " ".join(
                             f"{t.id}={t.motion_confidence:.3f}" for t in line_map.tracks
@@ -350,8 +404,9 @@ if __name__ == "__main__":
 
                 displayed += 1
 
-                if not args.headless and displayed % plot_every_n_scans == 0:
+                if render_plot and displayed % plot_every_n_scans == 0:
                     ax.clear()
+
                     if np.any(scan_ranges > 0):
                         ax.scatter(
                             scan_ranges[scan_ranges > 0]
@@ -362,12 +417,14 @@ if __name__ == "__main__":
                             color="0.65",
                             label="Current lidar points",
                         )
+
                     _draw_lines(
                         ax,
                         score.predicted_sensor,
                         color="tab:blue",
                         label="Predicted map lines",
                     )
+
                     for index, line in enumerate(lines):
                         _draw_lines(
                             ax,
@@ -377,11 +434,13 @@ if __name__ == "__main__":
                             ],
                             label="Current scan lines" if index == 0 else None,
                         )
+
                     ax.set_aspect("equal")
                     ax.set_xlim(-12, 12)
                     ax.set_ylim(-12, 12)
                     ax.set_xlabel("Right (m)")
                     ax.set_ylabel("Forward (m)")
+
                     tracks_by_id = {track.id: track for track in line_map.tracks}
                     for wall_id, predicted in zip(
                         score.predicted_ids, score.predicted_sensor
@@ -392,11 +451,14 @@ if __name__ == "__main__":
                             ax.text(
                                 center[1], center[0], f"#{wall_id} {confidence:.0%}"
                             )
+
                     ax.set_title(
                         f"Scan {displayed} · {len(line_map.tracks)} mapped walls\n"
-                        f"Motion evidence by wall · disagreement {score.sustained_disagreement:.2f}"
+                        f"Motion evidence by wall · disagreement "
+                        f"{score.sustained_disagreement:.2f}"
                     )
                     ax.grid()
+
                     score_ax.clear()
                     scan_numbers = range(
                         displayed - len(score_history) + 1, displayed + 1
@@ -413,6 +475,13 @@ if __name__ == "__main__":
                     score_ax.set_ylabel("Score")
                     score_ax.legend(loc="upper left")
                     score_ax.grid()
-                    plt.pause(0.001)
+
+                    fig.canvas.draw()
+
+                    if video_writer:
+                        video_writer.grab_frame()
+
+                    if show_plot:
+                        plt.pause(0.001)
     finally:
         log_file.close()

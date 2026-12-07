@@ -166,6 +166,27 @@ class TrajectoryTests(unittest.TestCase):
         self.assertEqual(len(mapper.tracks), 1)
         self.assertEqual(mapper.tracks[0].motion_confidence, 0)
 
+    def test_separated_fragments_share_one_known_wall(self):
+        mapper = LineMap()
+        mapper.integrate([line((4, -4), (4, 4))], pose_at())
+        pieces = [line((4.1, -4), (4.1, -1)), line((4.1, 1), (4.1, 4))]
+        score = mapper.integrate(pieces, pose_at())
+        self.assertEqual([t.id for t in mapper.tracks], [0])
+        self.assertEqual(len(score.fragments), 1)
+        self.assertEqual(mapper.tracks[0].observations, 2)
+        self.assertEqual(score.unexplained_fraction, 0)
+
+    def test_one_displaced_return_expires(self):
+        mapper = LineMap()
+        wall = line((4, -2), (4, 2))
+        mapper.integrate([wall], pose_at())
+        mapper.integrate([line((5, -2), (5, 2))], pose_at())
+        self.assertEqual(len(mapper.pending), 1)
+        for _ in range(4):
+            mapper.integrate([wall], pose_at())
+        self.assertFalse(mapper.pending)
+        self.assertEqual([t.id for t in mapper.tracks], [0])
+
     def test_distinct_walls_in_one_scan_keep_separate_ids(self):
         mapper = LineMap()
         pieces = [line((0, 2), (3, 2)), line((0, 2.5), (3, 2.5)), line((5, 2), (8, 2))]

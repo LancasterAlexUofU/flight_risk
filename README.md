@@ -36,7 +36,7 @@ means the reference walls supplied no usable evidence for that scan.
 
 ## City SITL flight tests
 
-These two courses start a local ArduCopter process with the custom `city-1`
+These courses start a local ArduCopter process with the custom `city-1`
 LD06 ray caster. The recorder uses the live scan reader and the EKF pose from
 MAVLink. Evaluation replays the recorded inputs through the mapper. Only the
 evaluator reads the surveyed building segments. It aligns them using the EKF's
@@ -53,6 +53,8 @@ speedup is 1.
 .venv/bin/python -B src/test_city_sitl.py /tmp/city-inside
 .venv/bin/python -B src/city_sitl_flight.py --scenario outside /tmp/city-outside
 .venv/bin/python -B src/test_city_sitl.py /tmp/city-outside
+.venv/bin/python -B src/city_sitl_flight.py --scenario maneuvers /tmp/city-maneuvers
+.venv/bin/python -B src/test_city_sitl.py /tmp/city-maneuvers
 ```
 
 The evaluator returns exit code 1 for a failed acceptance check. Each completed
