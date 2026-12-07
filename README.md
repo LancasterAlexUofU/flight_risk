@@ -33,3 +33,39 @@ Recordings contain one deskewed revolution, midpoint pose, speed and yaw rate
 per row. Omit `--headless` during replay to inspect the predictions visually.
 CSV diagnostics go to `data/` by default. A blank instantaneous disagreement
 means the reference walls supplied no usable evidence for that scan.
+
+## City SITL flight tests
+
+These two courses start a local ArduCopter process with the custom `city-1`
+LD06 ray caster. The recorder uses the live scan reader and the EKF pose from
+MAVLink. Evaluation replays the recorded inputs through the mapper. Only the
+evaluator reads the surveyed building segments. It aligns them using the EKF's
+reported global origin.
+
+From the repository root, with the custom SITL binary built in the sibling
+`ardupilot` checkout, run one course at a time. Use fresh output directories.
+The recorder binds loopback port 14600 and uses Linux process socket ownership
+to select packets from the launched simulator. The evaluator rejects a capture if fewer than 95% of route scans have 740–765 rays. The default
+speedup is 1.
+
+```bash
+.venv/bin/python -B src/city_sitl_flight.py --scenario inside /tmp/city-inside
+.venv/bin/python -B src/test_city_sitl.py /tmp/city-inside
+.venv/bin/python -B src/city_sitl_flight.py --scenario outside /tmp/city-outside
+.venv/bin/python -B src/test_city_sitl.py /tmp/city-outside
+```
+
+The evaluator returns exit code 1 for a failed acceptance check. Each completed
+evaluation writes `summary.json`, `evaluation.csv` (one row per route scan),
+and `wall-tracks.png` (the worst duplicate frame and the track-count history).
+The plot uses gray for the survey, blue for assigned tracks, red for overlapping
+duplicates, and orange for unassigned tracks. Inspect the flight with
+`.venv/bin/python src/test_line_map.py --replay /tmp/city-inside/scans.jsonl.gz`.
+
+A track must be within 15 degrees of a survey segment, with both endpoints
+within 1 m of that finite segment, to receive an assignment. Two IDs on one
+face count as duplicates when their overlap is at least 25 cm and half of the
+shorter projected span. Disjoint fragments are counted separately. Final-hover
+coverage checks whether each face visible on at least 12 first-hit bearings
+(0.5-degree spacing, 12 m range) has a corresponding map track. All numerical
+pass criteria are in `src/test_city_sitl.py`.
