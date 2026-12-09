@@ -36,6 +36,31 @@ def _draw_lines(ax, lines, *, color, label):
         )
 
 
+def _draw_drone(ax, x, y, *, yaw, sensor_view=False):
+    """Draw four rotors and a short arrow along the drone's forward axis."""
+    forward = np.array([0.0, 1.0]) if sensor_view else np.array([np.sin(yaw), np.cos(yaw)])
+    right = np.array([1.0, 0.0]) if sensor_view else np.array([np.cos(yaw), -np.sin(yaw)])
+    center = np.array([x, y])
+    rotors = [
+        center + forward * fore + right * side
+        for fore in (-0.2, 0.2)
+        for side in (-0.2, 0.2)
+    ]
+    points = np.asarray(rotors)
+    ax.scatter(points[:, 0], points[:, 1], s=24, facecolors="none",
+               edgecolors="black", linewidths=1.2, zorder=10)
+    ax.plot([x, x + forward[0] * 0.65], [y, y + forward[1] * 0.65],
+            color="black", linewidth=1.5, zorder=10)
+
+
+def _load_ground_truth(path):
+    if path is None or not path.exists():
+        return None
+    with path.open(encoding="utf-8") as stream:
+        metadata = json.load(stream)
+    return np.asarray(metadata.get("city_walls_m", []), dtype=float).reshape(-1, 2, 2)
+
+
 def _scan_colors(value: str) -> list[str]:
     colors = [color.strip() for color in value.split(",")]
     if not colors or any(not color for color in colors):
@@ -175,6 +200,11 @@ if __name__ == "__main__":
         "--baseline", type=Path, help="optional baseline trained with this mapper"
     )
     parser.add_argument(
+        "--ground-truth",
+        type=Path,
+        help="route.json containing surveyed walls; defaults to route.json beside replay",
+    )
+    parser.add_argument(
         "--scan-plane",
         choices=("horizontal", "body"),
         default="horizontal",
@@ -236,14 +266,22 @@ if __name__ == "__main__":
         f"line_motion_baseline_{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}.csv"
     )
 
+    ground_truth_path = args.ground_truth
+    if ground_truth_path is None and args.replay:
+        candidate = args.replay.parent / "route.json"
+        if candidate.exists():
+            ground_truth_path = candidate
+    ground_truth_walls = _load_ground_truth(ground_truth_path)
+
     if render_plot:
         if show_plot:
             plt.ion()
-        fig, (ax, score_ax) = plt.subplots(1, 2, figsize=(13, 6))
+        fig, (ax, score_ax, truth_ax) = plt.subplots(1, 3, figsize=(18, 6))
         fig.tight_layout()
 
     score_history = deque(maxlen=300)
     disagreement_history = deque(maxlen=300)
+    navigation_path = deque(maxlen=1200)
     log_file = log_path.open("w", newline="", encoding="utf-8")
     phase_path = output_dir / "line_motion_phase.txt"
     log = csv.DictWriter(
@@ -352,6 +390,9 @@ if __name__ == "__main__":
                 score_history.append(score.raw_error)
                 disagreement_history.append(score.sustained_disagreement)
                 yaw = float(tf_n_s.rotation.as_euler("xyz")[2])
+                navigation_path.append(
+                    (float(tf_n_s.translation[1]), float(tf_n_s.translation[0]), yaw)
+                )
                 phase = (
                     phase_path.read_text(encoding="utf-8").strip()
                     if phase_path.exists()
@@ -462,6 +503,7 @@ if __name__ == "__main__":
                     ax.set_ylim(-12, 12)
                     ax.set_xlabel("Right (m)")
                     ax.set_ylabel("Forward (m)")
+                    _draw_drone(ax, 0.0, 0.0, yaw=0.0, sensor_view=True)
 
                     tracks_by_id = {track.id: track for track in line_map.tracks}
                     for wall_id, predicted in zip(
@@ -497,6 +539,27 @@ if __name__ == "__main__":
                     score_ax.set_ylabel("Score")
                     score_ax.legend(loc="upper left")
                     score_ax.grid()
+
+                    truth_ax.clear()
+                    if ground_truth_walls is not None:
+                        for index, wall in enumerate(ground_truth_walls):
+                            truth_ax.plot(
+                                wall[:, 1], wall[:, 0], color="0.35", linewidth=2,
+                                label="Surveyed city walls" if index == 0 else None,
+                            )
+                    if navigation_path:
+                        path_points = np.asarray(navigation_path)
+                        truth_ax.plot(path_points[:, 0], path_points[:, 1],
+                                      color="tab:blue", linewidth=1, label="Flight path")
+                        drone_east, drone_north, drone_yaw = path_points[-1]
+                        _draw_drone(truth_ax, drone_east, drone_north, yaw=drone_yaw)
+                    truth_ax.set_aspect("equal")
+                    truth_ax.set_xlabel("East (m)")
+                    truth_ax.set_ylabel("North (m)")
+                    truth_ax.set_title("Ground truth · surveyed geometry")
+                    truth_ax.grid()
+                    if ground_truth_walls is not None or navigation_path:
+                        truth_ax.legend(loc="upper left")
 
                     fig.canvas.draw()
 

@@ -68,6 +68,16 @@ To view the saved offline static-scan example, replay the recording already in
 .venv/bin/python src/test_line_map.py --replay data/static_lidar_spoof.gz
 ```
 
+The line-map plot includes a four-rotor drone marker and forward direction.
+For a recorded city flight, it also shows surveyed wall geometry, the flight
+path, and the current drone pose in a separate ground-truth panel. The route
+folder's `route.json` is detected automatically. For transformed attack
+recordings stored elsewhere, pass the source flight metadata explicitly:
+
+```bash
+.venv/bin/python src/test_line_map.py --replay /tmp/flight-risk-attacks/city-single-override.gz --ground-truth /tmp/flight-risk-city-west-east/route.json
+```
+
 To make another example from a recording created by the capture command above,
 freeze its first scan and replay the generated copy:
 

@@ -28,6 +28,11 @@ LONGITUDE_SCALE = METERS_PER_DEG * math.cos(math.radians(LAT))
 # phase, target north/east, speed limit, yaw rate, minimum phase seconds.
 # Each waypoint also requires arrival within 0.8 m and a two-second dwell.
 COURSES = {
+    "west-east": [
+        ("start-west", 0, -18, 2, 0, 3),
+        ("cross-city", 0, 18, 3, 0, 18),
+        ("destination", 0, 18, 2, 0, 3),
+    ],
     "maneuvers": [
         ("initial", 0, 0, 2, 0, 8),
         ("face-wall", 0, 5, 2, 0, 6),
