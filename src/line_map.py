@@ -1,5 +1,6 @@
 """Persistent 2-D line map and scan-to-map consistency scoring."""
 
+from collections import deque
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -16,6 +17,31 @@ class LineMatch:
     offset_error_m: float
     overlap_fraction: float
     wall_id: int
+
+
+@dataclass
+class ScanLineEvidence:
+    """One vote per informative historical viewpoint for a current segment."""
+
+    supporting_views: int = 0
+    conflicting_views: int = 0
+
+    @property
+    def support(self):
+        return self.supporting_views / (self.supporting_views + self.conflicting_views + 1)
+
+    @property
+    def conflict(self):
+        return self.conflicting_views / (self.supporting_views + self.conflicting_views + 1)
+
+
+@dataclass
+class ScanView:
+    pose: Tf
+    horizontal_inverse: np.ndarray
+    lines: list[LineSegment]
+    directions: np.ndarray
+    ranges: np.ndarray
 
 
 @dataclass
@@ -40,6 +66,7 @@ class LineScanScore:
     disagreement: float | None = None
     learning_paused: bool = False
     sustained_disagreement: float = 0.0
+    scan_line_evidence: list[ScanLineEvidence] = field(default_factory=list)
 
 
 @dataclass
@@ -161,6 +188,7 @@ class LineMap:
         self.tracks: list[WallTrack] = []
         self.max_tracks = max_tracks
         self.scan_number = 0
+        self.scan_views: deque[ScanView] = deque(maxlen=12)
         self.distinct_pairs: set[tuple[int, int]] = set()
         self.pending: list[tuple[int, LineSegment]] = []
         self.next_id = 0
@@ -377,6 +405,7 @@ class LineMap:
             len(scan_lines), 1
         )
         score.predicted_ids = [self.tracks[i].id for i, _ in indexed_predictions]
+        score.scan_line_evidence = self._scan_line_evidence(scan_lines, tf_n_s)
         if (angles_rad is None) != (ranges_m is None):
             raise ValueError("provide both angles_rad and ranges_m")
         if ranges_m is not None:
@@ -451,6 +480,70 @@ class LineMap:
                 )
             )
         return score
+
+    def _scan_line_evidence(self, lines, pose):
+        evidence = [ScanLineEvidence() for _ in lines]
+        if abs(np.linalg.det(pose.rotation.as_matrix()[:2, :2])) < 1e-6:
+            return evidence
+        for observed, votes in zip(lines, evidence):
+            world = self._transform_line(observed, pose)
+            for view in self.scan_views:
+                expected = self._project_wall(world, view.pose, view.horizontal_inverse)
+                if _view_difference(expected, observed) < 1:
+                    continue
+                expected = self._clip_to_sensor_range(expected)
+                if expected is None:
+                    continue
+                hits, through = _ray_evidence(
+                    expected, view.directions, view.ranges, self.max_match_distance_m
+                )
+                # A fitted line prevents a few rays crossing an unrelated face
+                # at a corner from corroborating the whole segment.
+                aligned = self._has_matching_span(
+                    expected, view.lines, np.deg2rad(8), 2 * self.offset_scale_m
+                )
+                if aligned and through <= hits:
+                    votes.supporting_views += 1
+                elif through >= 3 and through >= 2 * hits:
+                    votes.conflicting_views += 1
+                elif not aligned and self._has_matching_span(
+                    observed, view.lines, np.deg2rad(2), self.offset_scale_m / 2
+                ):
+                    # The old scan contains this same sensor-relative return
+                    # although its world-fixed prediction was distinguishable.
+                    votes.conflicting_views += 1
+        return evidence
+
+    @staticmethod
+    def _has_matching_span(line, candidates, angle_limit, offset_limit):
+        length = np.linalg.norm(line.end[:2] - line.start[:2])
+        for candidate in candidates:
+            angle, offset, overlap, _ = _line_metrics(line, candidate)
+            if angle > angle_limit or offset > offset_limit or overlap < 0.5:
+                continue
+            candidate_length = np.linalg.norm(candidate.end[:2] - candidate.start[:2])
+            if overlap * candidate_length >= 0.5 * length:
+                return True
+        return False
+
+    def _remember_scan_view(self, lines, pose, angles_rad, ranges_m):
+        horizontal = pose.rotation.as_matrix()[:2, :2]
+        if abs(np.linalg.det(horizontal)) < 1e-6:
+            return
+        for view in self.scan_views:
+            distance = np.linalg.norm(view.pose.translation[:2] - pose.translation[:2])
+            rotation = (view.pose.rotation.inv() * pose.rotation).magnitude()
+            if distance < 0.4 and rotation < np.deg2rad(8):
+                return
+        angles = np.asarray([] if angles_rad is None else angles_rad)
+        ranges = np.asarray([] if ranges_m is None else ranges_m)
+        valid = np.isfinite(angles) & (ranges > 0) & (ranges <= self.max_sensor_range_m)
+        if not lines and not np.any(valid):
+            return
+        directions = np.column_stack((np.cos(angles[valid]), np.sin(angles[valid])))
+        self.scan_views.append(
+            ScanView(pose, np.linalg.inv(horizontal), list(lines), directions, ranges[valid])
+        )
 
     def _view_verdict(self, track, observed, pose, horizontal_inverse):
         # Compare two hypotheses at the same viewpoint: a fixed world wall
@@ -546,6 +639,7 @@ class LineMap:
             scan_lines, tf_n_s, angles_rad=angles_rad, ranges_m=ranges_m
         )
         self.sustained_disagreement = score.sustained_disagreement
+        self._remember_scan_view(scan_lines, tf_n_s, angles_rad, ranges_m)
         if (
             score.learning_paused
             or abs(np.linalg.det(tf_n_s.rotation.as_matrix()[:2, :2])) < 1e-6

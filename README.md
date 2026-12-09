@@ -16,6 +16,33 @@ change in viewpoint predicts the observed change in wall angle or distance.
 The percentage is a heuristic score. The CSV also logs each wall's RMS
 perpendicular matching error in meters.
 
+The blue `#` label scores a persistent map wall. Its percentage is
+`100 × verified_views / (verified_views + 3 + contradictions)`. A view earns
+credit when motion would change the supporting line by at least 8 degrees or
+0.4 m and the observation fits the world-fixed prediction better than the old
+sensor-relative line. Three verified views with zero contradictions give 50%.
+The mapper caps verified views at 32. On learning-enabled scans, ray or motion
+contradictions increment the penalty and an accepted primary match reduces it
+by one, down to zero.
+
+The colored `S0`, `S1`, … labels score the individual segments in the current
+scan. Each segment is projected into up to 12 earlier viewpoints. A viewpoint
+can vote once if motion changes the predicted line by at least 8 degrees or
+0.4 m. A matching span supports a fixed wall. Earlier rays extending well
+through the predicted segment can contradict it. A segment repeating in sensor
+coordinates while its world-fixed prediction lacks a matching span can also
+supply conflict. A missing match alone supplies no vote. These checks run even
+when map learning pauses.
+
+For `s` supporting and `c` conflicting viewpoints, the two percentages are
+`100 × s / (s + c + 1)` and `100 × c / (s + c + 1)`. The extra count reserves
+weight for uncertainty. Four conflicting views give 0% support and 80% conflict.
+With no informative views, the plot shows `unknown`. The CSV's
+`scan_line_evidence` JSON array stores both fractions (0–1), vote counts and the
+zero-based detection index for that scan. Indices can change each revolution.
+These scores describe consistency with stationary geometry and the supplied
+poses. Moving obstacles, pose error and scene changes can also cause conflict.
+
 Run the deterministic box, street, visibility, lag and eviction tests with:
 
 ```bash
@@ -33,6 +60,24 @@ Recordings contain one deskewed revolution, midpoint pose, speed and yaw rate
 per row. Omit `--headless` during replay to inspect the predictions visually.
 CSV diagnostics go to `data/` by default. A blank instantaneous disagreement
 means the reference walls supplied no usable evidence for that scan.
+
+To view the saved offline static-scan example, replay the recording already in
+`data/`:
+
+```bash
+.venv/bin/python src/test_line_map.py --replay data/static_lidar_spoof.gz
+```
+
+To make another example from a recording created by the capture command above,
+freeze its first scan and replay the generated copy:
+
+```bash
+.venv/bin/python src/make_static_lidar_replay.py /tmp/city-scans.jsonl.gz /tmp/static-lidar.jsonl.gz
+.venv/bin/python src/test_line_map.py --replay /tmp/static-lidar.jsonl.gz
+```
+
+These commands operate on local recordings for visualization; they do not
+transmit data to a live sensor.
 
 ## City SITL flight tests
 

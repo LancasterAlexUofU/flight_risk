@@ -278,6 +278,7 @@ if __name__ == "__main__":
             "baseline_bucket",
             "baseline_samples",
             "baseline_z",
+            "scan_line_evidence",
         ],
     )
     log.writeheader()
@@ -374,6 +375,16 @@ if __name__ == "__main__":
                         "unmatched_fraction": score.unmatched_fraction,
                         "predicted_lines": len(score.predicted_sensor),
                         "scan_lines": len(lines),
+                        "scan_line_evidence": json.dumps([
+                            {
+                                "scan_index": i,
+                                "support": round(e.support, 4),
+                                "conflict": round(e.conflict, 4),
+                                "supporting_views": e.supporting_views,
+                                "conflicting_views": e.conflicting_views,
+                            }
+                            for i, e in enumerate(score.scan_line_evidence)
+                        ]),
                         "matched_lines": len(score.matches) + len(score.fragments),
                         "unexplained_scan_fraction": score.unexplained_fraction,
                         "merged_wall_ids": " ".join(map(str, score.merged_wall_ids)),
@@ -426,13 +437,24 @@ if __name__ == "__main__":
                     )
 
                     for index, line in enumerate(lines):
+                        evidence = score.scan_line_evidence[index]
+                        color = args.scan_line_colors[index % len(args.scan_line_colors)]
                         _draw_lines(
                             ax,
                             [line],
-                            color=args.scan_line_colors[
-                                index % len(args.scan_line_colors)
-                            ],
+                            color=color,
                             label="Current scan lines" if index == 0 else None,
+                        )
+                        label = (
+                            f"{evidence.support:.0%} support / {evidence.conflict:.0%} conflict"
+                            if evidence.supporting_views or evidence.conflicting_views
+                            else "unknown"
+                        )
+                        center = (line.start + line.end) / 2
+                        ax.annotate(
+                            f"S{index} {label}", (center[1], center[0]),
+                            xytext=(0, -12), textcoords="offset points",
+                            color=color, fontsize=8,
                         )
 
                     ax.set_aspect("equal")

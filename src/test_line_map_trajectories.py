@@ -50,6 +50,36 @@ def line(start, end):
 
 
 class TrajectoryTests(unittest.TestCase):
+    def test_current_lines_get_separate_viewpoint_votes(self):
+        mapper = LineMap()
+        real = ((4, -2), (4, 2))
+        for x in (0, 0.5, 1, 1.5):
+            ranges = raycast([real, ((-4, -4), (-4, 4))], pose_at(x))
+            stationary = line((4 - x, -2), (4 - x, 2))
+            for _ in range(3):
+                score = mapper.integrate(
+                    [stationary], pose_at(x), angles_rad=ANGLES, ranges_m=ranges
+                )
+                if x == 0:
+                    self.assertEqual(score.scan_line_evidence[0].support, 0)
+                    self.assertEqual(score.scan_line_evidence[0].conflict, 0)
+        # A newly seen segment lies in space traversed by earlier rays.
+        # Its neighbor still receives all four votes for the fixed world wall.
+        current = [line((-3, -1), (-3, 1)), line((2, -2), (2, 2))]
+        score = mapper.compare(current, pose_at(2))
+        conflict, support = score.scan_line_evidence
+        self.assertEqual((conflict.conflicting_views, conflict.supporting_views), (4, 0))
+        self.assertEqual((support.supporting_views, support.conflicting_views), (4, 0))
+        self.assertAlmostEqual(conflict.conflict, 0.8)
+        self.assertAlmostEqual(support.support, 0.8)
+
+    def test_occluded_or_unseen_segment_has_no_scan_evidence(self):
+        mapper = LineMap()
+        feed(mapper, BOX, pose_at())
+        score = mapper.compare([line((7, -1), (7, 1))], pose_at(1))
+        evidence = score.scan_line_evidence[0]
+        self.assertEqual((evidence.support, evidence.conflict), (0, 0))
+
     def test_hold_and_turn(self):
         for frozen in (False, True):
             with self.subTest(frozen=frozen):
