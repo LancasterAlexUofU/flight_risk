@@ -214,13 +214,21 @@ def fly(link, folder, name):
         while pos.time_boot_ms - began < (minimum + 40) * 1000:
             now = pos.time_boot_ms
             if now - last_sent >= 500:
-                # Use position and yaw rate, ignoring velocity, acceleration, yaw.
+                # The west-east test holds an east-facing heading while the
+                # other courses retain their original commanded yaw rate.
+                type_mask = 1528
+                yaw_target = 0.0
+                yaw_rate_target = math.radians(yaw_rate)
+                if name == "west-east":
+                    type_mask = 2552
+                    yaw_target = math.pi / 2
+                    yaw_rate_target = 0.0
                 link.mav.set_position_target_local_ned_send(
                     0,
                     link.target_system,
                     link.target_component,
                     M.MAV_FRAME_LOCAL_NED,
-                    1528,
+                    type_mask,
                     n - origin[0],
                     e - origin[1],
                     -3,
@@ -230,8 +238,8 @@ def fly(link, folder, name):
                     0,
                     0,
                     0,
-                    0,
-                    math.radians(yaw_rate),
+                    yaw_target,
+                    yaw_rate_target,
                 )
                 last_sent = now
             pos = position(link)
@@ -279,7 +287,13 @@ def record(args):
     params.write_text("SERIAL5_PROTOCOL 11\nPRX1_TYPE 16\nSERIAL1_PROTOCOL 2\n")
     set_phase(folder, "startup")
     home_n = COURSES[args.scenario][0][1]
-    home = f"{LAT + home_n / METERS_PER_DEG:.8f},{LON},54.15,0"
+    home_e = COURSES[args.scenario][0][2]
+    home = (
+        f"{LAT + home_n / METERS_PER_DEG:.8f},"
+        f"{LON + home_e / LONGITUDE_SCALE:.8f},54.15,90"
+        if args.scenario == "west-east"
+        else f"{LAT + home_n / METERS_PER_DEG:.8f},{LON},54.15,0"
+    )
     with (
         closing(mavutil.mavlink_connection("udpin:127.0.0.1:0")) as link,
         (folder / "sitl.log").open("w") as log,

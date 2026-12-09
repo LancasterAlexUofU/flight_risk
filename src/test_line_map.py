@@ -58,7 +58,11 @@ def _load_ground_truth(path):
         return None
     with path.open(encoding="utf-8") as stream:
         metadata = json.load(stream)
-    return np.asarray(metadata.get("city_walls_m", []), dtype=float).reshape(-1, 2, 2)
+    walls = np.asarray(metadata.get("city_walls_m", []), dtype=float).reshape(-1, 2, 2)
+    origin_north, origin_east = metadata.get("ekf_origin_city_ne_m", (0.0, 0.0))
+    walls[:, :, 0] -= origin_north
+    walls[:, :, 1] -= origin_east
+    return walls
 
 
 def _scan_colors(value: str) -> list[str]:
