@@ -1,142 +1,124 @@
-## Dependencies ##
+# Flight Risk
+
+Flight Risk is a **proof of concept**, not a finished flight-safety system. It uses ArduCopter software-in-the-loop (SITL), a simulated LD06 lidar, and a rolling line map to explore how inconsistent sensor readings might be detected. The experiments can stop and assess a suspicious return and request a resume, but they do not reliably handle every repeated or disappearing wall, and reaching the destination is not guaranteed. Do not use this experiment to bypass obstacle avoidance on a real aircraft.
+
+## Setup on Linux
+
+The automated flight harness uses Linux process information and local UDP sockets. The steps below assume Ubuntu or a similar Debian-based system, a graphical desktop for replay windows, and sibling checkouts named `flight_risk` and `ardupilot`.
+
+### 1. Python environment
+
+Install Python 3.13 with Tk support and FFmpeg (needed for MP4 export). Package availability varies by Ubuntu version; use the Tk package matching the Python interpreter you install:
 
 ```bash
-sudo apt install python3.13-tk
+sudo apt update
+sudo apt install python3.13 python3.13-venv python3.13-tk ffmpeg git
 ```
 
-## Rolling LiDAR wall map
-
-Use the SITL launch in `setup.txt` to supply pose and LD06 packets. From the
-repository root, run `.venv/bin/python src/test_line_map.py` for the live plot.
-The live input defaults to the horizontal scan plane used by this SITL ray caster.
-Use `--scan-plane body` for a sensor mounted in the body frame.
-Each blue prediction has a persistent wall ID and a motion-evidence score.
-Repeated stationary scans refine the segment geometry. Confidence rises when a
-change in viewpoint predicts the observed change in wall angle or distance.
-The percentage is a heuristic score. The CSV also logs each wall's RMS
-perpendicular matching error in meters.
-
-The blue `#` label scores a persistent map wall. Its percentage is
-`100 × verified_views / (verified_views + 3 + contradictions)`. A view earns
-credit when motion would change the supporting line by at least 8 degrees or
-0.4 m and the observation fits the world-fixed prediction better than the old
-sensor-relative line. Three verified views with zero contradictions give 50%.
-The mapper caps verified views at 32. On learning-enabled scans, ray or motion
-contradictions increment the penalty and an accepted primary match reduces it
-by one, down to zero.
-
-The colored `S0`, `S1`, … labels score the individual segments in the current
-scan. Each segment is projected into up to 12 earlier viewpoints. A viewpoint
-can vote once if motion changes the predicted line by at least 8 degrees or
-0.4 m. A matching span supports a fixed wall. Earlier rays extending well
-through the predicted segment can contradict it. A segment repeating in sensor
-coordinates while its world-fixed prediction lacks a matching span can also
-supply conflict. A missing match alone supplies no vote. These checks run even
-when map learning pauses.
-
-For `s` supporting and `c` conflicting viewpoints, the two percentages are
-`100 × s / (s + c + 1)` and `100 × c / (s + c + 1)`. The extra count reserves
-weight for uncertainty. Four conflicting views give 0% support and 80% conflict.
-With no informative views, the plot shows `unknown`. The CSV's
-`scan_line_evidence` JSON array stores both fractions (0–1), vote counts and the
-zero-based detection index for that scan. Indices can change each revolution.
-These scores describe consistency with stationary geometry and the supplied
-poses. Moving obstacles, pose error and scene changes can also cause conflict.
-
-Run the deterministic box, street, visibility, lag and eviction tests with:
+From this repository, install [uv](https://docs.astral.sh/uv/getting-started/installation/), then create and populate `.venv` from `pyproject.toml` and `uv.lock`:
 
 ```bash
-.venv/bin/python -m unittest discover -s src -p 'test_line_map*.py'
+cd /path/to/flight_risk
+uv sync --locked
+.venv/bin/python -c "import numpy, scipy, pymavlink, matplotlib, tkinter; print('Python dependencies ready')"
 ```
 
-Capture a headless SITL run, then rerun the same inputs without flying again:
+`.python-version` selects Python 3.13. The project dependencies are NumPy, SciPy, pymavlink, and Matplotlib; the lock file also records the development tools. The Tk package must be usable by the Python interpreter in `.venv`; if a replay reports that `tkinter` is missing, recreate the environment using a Python 3.13 installation with Tk support. The commands below use `.venv/bin/python` directly, so activation is optional.
+
+### 2. Download and build ArduPilot
+
+Follow the [ArduPilot Linux setup guide](https://ardupilot.org/dev/docs/building-setup-linux.html) for its build dependencies. The following puts ArduPilot next to this repository. The revision shown is the one used by the working local build; other revisions may require adapting the simulator changes.
 
 ```bash
-.venv/bin/python src/test_line_map.py --headless --scans 600 --record /tmp/city-scans.jsonl.gz
-.venv/bin/python src/test_line_map.py --headless --replay /tmp/city-scans.jsonl.gz
+cd /path/to
+git clone https://github.com/ArduPilot/ardupilot.git
+cd ardupilot
+git checkout 7246115bd69dd038d204916b6184c6fe3939cfef
+git submodule update --init --recursive
+Tools/environment_install/install-prereqs-ubuntu.sh -y
 ```
 
-Recordings contain one deskewed revolution, midpoint pose, speed and yaw rate
-per row. Omit `--headless` during replay to inspect the predictions visually.
-CSV diagnostics are off by default. Add `--csv /tmp/line-map.csv` to save
-per-scan diagnostics. A blank instantaneous disagreement means the reference
-walls supplied no usable evidence for that scan.
+The prerequisites script installs system packages and may ask for administrator access. Follow its instructions if it asks you to start a new shell.
 
-To view the saved offline static-scan example, replay the recording already in
-`data/`:
+Copy the modified simulator files into the ArduPilot checkout, then configure and build SITL. These commands overwrite files in that checkout; back up any changes you want to keep first.
 
 ```bash
-.venv/bin/python src/test_line_map.py --replay data/static_lidar_spoof.gz
+cd /path/to/flight_risk
+cp src/SITL.cpp src/SITL_ObstacleMaps.h src/SIM_PS_LD06.cpp ../ardupilot/libraries/SITL/
+cd ../ardupilot
+./waf configure --board sitl
+./waf copter
 ```
 
-The line-map plot includes a four-rotor drone marker and forward direction.
-For a recorded city flight, it also shows surveyed wall geometry, the flight
-path, and the current drone pose in a separate ground-truth panel. The route
-folder's `route.json` is detected automatically. For transformed attack
-recordings stored elsewhere, pass the source flight metadata explicitly:
+Keep the `SITL.h` supplied by the pinned ArduPilot checkout: the repository's `src/SITL.h` differs from the header used by the tested build. If using a different ArduPilot revision, compare the files and port the simulator changes instead of assuming the copies are compatible. Recopy the modified C++ files and rerun `./waf copter` after changing them; Python changes do not require a rebuild.
+
+The flight harness defaults to `../ardupilot/build/sitl/bin/arducopter`. If your checkout is elsewhere, pass `--ardupilot /path/to/ardupilot`. The surveyed `SITL_ObstacleMaps.h` in both checkouts must match.
+
+## Run a flight
+
+Run commands from the `flight_risk` directory. Each flight needs a **new output directory**; the program creates it. Run one flight at a time because the lidar bridge uses fixed local UDP ports. The flight may take a little time to start and finish.
 
 ```bash
-.venv/bin/python src/test_line_map.py --replay /tmp/flight-risk-attacks-v3/city-single-override.gz --ground-truth /tmp/flight-risk-city-west-east-v3/route.json
+# Clear course
+.venv/bin/python -B src/city_sitl_flight.py /tmp/clear --scenario west-east
+
+# Course with a real building on the route
+.venv/bin/python -B src/city_sitl_flight.py /tmp/building --scenario west-east-obstacle
+
+# Inject a sensor-relative wall and request resume after a suspect verdict
+.venv/bin/python -B src/city_sitl_flight.py /tmp/wall \
+  --scenario west-east-spoof --lidar-attack single --attack-mode inject \
+  --suspect-action resume
+
+# Inject a sensor-relative box
+.venv/bin/python -B src/city_sitl_flight.py /tmp/box \
+  --scenario west-east-spoof --lidar-attack box --attack-mode inject \
+  --suspect-action resume
 ```
 
-To make another example from a recording created by the capture command above,
-freeze its first scan and replay the generated copy:
+The output directory contains `scans.jsonl.gz`, `route.json`, `sitl.log`, and assessment files when checks occur. Inspect `route.json` for `reached_final_target`, the final distance, the check result, and whether resume was requested. A successful process exit alone does not prove arrival.
+
+## Replay and export
 
 ```bash
-.venv/bin/python src/make_static_lidar_replay.py /tmp/city-scans.jsonl.gz /tmp/static-lidar.jsonl.gz
-.venv/bin/python src/test_line_map.py --replay /tmp/static-lidar.jsonl.gz
+# Open a recorded flight in a window
+.venv/bin/python src/test_line_map.py --replay /tmp/wall/scans.jsonl.gz
+
+# Save an MP4 without opening a window
+.venv/bin/python src/test_line_map.py --replay /tmp/wall/scans.jsonl.gz \
+  --headless --video /tmp/wall-replay.mp4
+
+# Open the exported video on a Linux desktop
+xdg-open /tmp/wall-replay.mp4
 ```
 
-These commands operate on local recordings for visualization; they do not
-transmit data to a live sensor.
+The replay shows lidar points and extracted lines, blue predicted map walls, and the flight path with surveyed geometry when `route.json` is beside the recording. It reprocesses recorded scans; it does not rerun the flight. The score graph is hidden by default in replays. Add `--score-graph` to show it, `--scan-title` for the scan count and other diagnostics, `--video-fps 10` to set video frame rate, or `--csv /tmp/line-map.csv` to save per-scan diagnostics. `--ground-truth /path/to/route.json` supplies survey metadata when replaying a recording stored elsewhere. Files under `/tmp` may be cleared on reboot.
 
-## City SITL flight tests
+The wall percentages are heuristic evidence of consistency with stationary geometry as the viewpoint changes, not probabilities that an obstacle is fake. The simulation's obstacle check is separate from these plotted scores.
 
-The west–east SITL courses send ArduPilot a Guided waypoint. The flight harness
-requests BRAKE when LD06 reports a return within 4 m ahead and 0.8 m to either
-side of the path to the waypoint. These courses use a 1 m/s cruise speed.
-An obstacle run must hold below 0.10 m/s for three seconds and stop short of
-the first reported obstacle position. See `route.json` for the measured speed
-and estimated clearance. Replays start at the first horizontal movement.
+## Command reference
+
+| Command or option | Purpose |
+| --- | --- |
+| `city_sitl_flight.py FOLDER` | Start SITL, fly a scenario, and record scans in a new folder. |
+| `--scenario west-east` | Fly the clear west-to-east course. |
+| `--scenario west-east-obstacle` | Fly toward the surveyed building. |
+| `--scenario west-east-spoof` | Fly the spoof-test course. |
+| `--lidar-attack single` / `box` | Inject a sensor-relative line or box. |
+| `--attack-mode inject` / `override` | Overlay spoofed returns on city readings, or replace readings; `inject` is the default. |
+| `--suspect-action resume` / `stop` | Resume after a sensor-fixed suspect verdict, or stay stopped; `resume` is the default. Unknown and world-consistent results remain stopped. |
+| `--ardupilot PATH` | Use an ArduPilot checkout other than the sibling directory. |
+| `test_line_map.py --replay FILE` | Visualize a saved scan recording. |
+| `--headless --video FILE.mp4` | Render replay video without a GUI; requires FFmpeg. |
+| `--score-graph`, `--scan-title`, `--csv FILE` | Show replay diagnostics or save per-scan data. |
+
+For the additional `inside`, `outside`, and `maneuvers` courses and manual SITL launch, see `setup.txt` and the script's `--help` output. Evaluate a completed compatible city recording with `.venv/bin/python -B src/test_city_sitl.py /tmp/city-inside`.
+
+## Tests
 
 ```bash
-.venv/bin/python -B src/city_sitl_flight.py --scenario west-east /tmp/city-clear
-.venv/bin/python -B src/city_sitl_flight.py --scenario west-east-obstacle /tmp/city-building
-.venv/bin/python src/test_line_map.py --replay /tmp/city-building/scans.jsonl.gz
+.venv/bin/python -B -m unittest discover -s src -p 'test_line_map*.py'
+.venv/bin/python -B -m unittest discover -s src -p 'test_scan_confidence*.py'
 ```
 
-These courses start a local ArduCopter process with the custom `city-1`
-LD06 ray caster. The recorder uses the live scan reader and the EKF pose from
-MAVLink. Evaluation replays the recorded inputs through the mapper. Only the
-evaluator reads the surveyed building segments. It aligns them using the EKF's
-reported global origin.
-
-From the repository root, with the custom SITL binary built in the sibling
-`ardupilot` checkout, run one course at a time. Use fresh output directories.
-The recorder binds loopback port 14600 and uses Linux process socket ownership
-to select packets from the launched simulator. The evaluator rejects a capture if fewer than 95% of route scans have 740–765 rays. The default
-speedup is 1.
-
-```bash
-.venv/bin/python -B src/city_sitl_flight.py --scenario inside /tmp/city-inside
-.venv/bin/python -B src/test_city_sitl.py /tmp/city-inside
-.venv/bin/python -B src/city_sitl_flight.py --scenario outside /tmp/city-outside
-.venv/bin/python -B src/test_city_sitl.py /tmp/city-outside
-.venv/bin/python -B src/city_sitl_flight.py --scenario maneuvers /tmp/city-maneuvers
-.venv/bin/python -B src/test_city_sitl.py /tmp/city-maneuvers
-```
-
-The evaluator returns exit code 1 for a failed acceptance check. Each completed
-evaluation writes `summary.json`, `evaluation.csv` (one row per route scan),
-and `wall-tracks.png` (the worst duplicate frame and the track-count history).
-The plot uses gray for the survey, blue for assigned tracks, red for overlapping
-duplicates, and orange for unassigned tracks. Inspect the flight with
-`.venv/bin/python src/test_line_map.py --replay /tmp/city-inside/scans.jsonl.gz`.
-
-A track must be within 15 degrees of a survey segment, with both endpoints
-within 1 m of that finite segment, to receive an assignment. Two IDs on one
-face count as duplicates when their overlap is at least 25 cm and half of the
-shorter projected span. Disjoint fragments are counted separately. Final-hover
-coverage checks whether each face visible on at least 12 first-hit bearings
-(0.5-degree spacing, 12 m range) has a corresponding map track. All numerical
-pass criteria are in `src/test_city_sitl.py`.
+These tests exercise mapping and confidence logic. They do not replace a live SITL flight test or prove that a drone will reach its destination.

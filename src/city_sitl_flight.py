@@ -123,6 +123,7 @@ def capture(folder, pid):
     assessment = None
     check_samples = {}
     check_done = set()
+    previous_phase = None
 
     # Every installed copy of this simulated LD06 targets port 14600. Restrict
     # only the test reader's socket; a second SITL may be sending there too.
@@ -156,6 +157,11 @@ def capture(folder, pid):
         moving = False
         for angles, ranges, pose, speed, rate in scans:
             phase = (folder / "phase").read_text().strip()
+            if phase == 'check-init' and previous_phase != 'check-init':
+                check_done.clear()
+                check_samples.clear()
+                assessment = None
+            previous_phase = phase
             if phase == "done":
                 return
             yaw = float(pose.rotation.as_euler('xyz')[2])
@@ -334,6 +340,9 @@ def verify_obstacle(link, folder, pos):
     def yaw_to(yaw):
         command(link, M.MAV_CMD_CONDITION_YAW, math.degrees(yaw) % 360, 20, 0, 0)
     try:
+        (folder / 'ignore-line').unlink(missing_ok=True)
+        for label in ('init', 'left', 'right'):
+            (folder / f'check-{label}.json').unlink(missing_ok=True)
         set_phase(folder, 'check-init')
         initial = wait_for(folder / 'check-init.json')
         result['initial'] = initial
@@ -465,6 +474,7 @@ def fly(link, folder, name, suspect_action='resume'):
             new_detection = brake_event is None and (folder / "brake.json").exists()
             if new_detection:
                 brake_event = json.loads((folder / "brake.json").read_text())
+                check_result = None
                 if first_brake_event is None:
                     first_brake_event = brake_event
             if new_detection or now - last_sent >= 500:

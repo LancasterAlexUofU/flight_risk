@@ -209,6 +209,14 @@ if __name__ == "__main__":
     )
     parser.add_argument("--scans", type=int, help="exit after this many complete scans")
     parser.add_argument(
+        "--score-graph", action=argparse.BooleanOptionalAction, default=None,
+        help="show the score history graph (default: off for replay, on for live scans)",
+    )
+    parser.add_argument(
+        "--scan-title", action="store_true",
+        help="show scan number, wall count, and disagreement above the drone view",
+    )
+    parser.add_argument(
         "--output-dir", type=Path, default=Path(__file__).resolve().parents[1] / "data"
     )
     parser.add_argument(
@@ -258,10 +266,12 @@ if __name__ == "__main__":
     # A video still needs a figure, but --headless prevents a GUI window.
     show_plot = not args.headless
     render_plot = show_plot or args.video is not None
+    show_score_graph = args.score_graph if args.score_graph is not None else not args.replay
 
     matplotlib.use("Agg" if not show_plot else "TkAgg")
     import matplotlib.pyplot as plt
     from matplotlib.animation import FFMpegWriter
+    from matplotlib.lines import Line2D
 
     if args.video and not FFMpegWriter.isAvailable():
         parser.error(
@@ -293,7 +303,11 @@ if __name__ == "__main__":
     if render_plot:
         if show_plot:
             plt.ion()
-        fig, (ax, score_ax, truth_ax) = plt.subplots(1, 3, figsize=(18, 6))
+        if show_score_graph:
+            fig, (ax, score_ax, truth_ax) = plt.subplots(1, 3, figsize=(18, 6))
+        else:
+            fig, (ax, truth_ax) = plt.subplots(1, 2, figsize=(12, 6))
+            score_ax = None
         fig.tight_layout()
 
     score_history = deque(maxlen=300)
@@ -538,29 +552,40 @@ if __name__ == "__main__":
                                 center[1], center[0], f"#{wall_id} {confidence:.0%}"
                             )
 
-                    ax.set_title(
-                        f"Scan {displayed} · {len(line_map.tracks)} mapped walls\n"
-                        f"Motion evidence by wall · disagreement "
-                        f"{score.sustained_disagreement:.2f}"
-                    )
+                    title = "Lidar View"
+                    if args.scan_title:
+                        title += (
+                            f"\nScan {displayed} · {len(line_map.tracks)} mapped walls"
+                            f" · disagreement {score.sustained_disagreement:.2f}"
+                        )
+                    ax.set_title(title)
+                    ax.legend(handles=[
+                        Line2D([], [], color="0.65", marker=".", linestyle="None",
+                               label="Lidar points"),
+                        Line2D([], [], color=args.scan_line_colors[0], linewidth=2,
+                               label="Lidar lines (various colors)"),
+                        Line2D([], [], color="tab:blue", linewidth=2,
+                               label="Predicted map walls"),
+                    ], loc="upper left", fontsize="small")
                     ax.grid()
 
-                    score_ax.clear()
-                    scan_numbers = range(
-                        displayed - len(score_history) + 1, displayed + 1
-                    )
-                    score_ax.plot(
-                        scan_numbers, score_history, label="Geometric discrepancy"
-                    )
-                    score_ax.plot(
-                        scan_numbers,
-                        disagreement_history,
-                        label="Sustained disagreement",
-                    )
-                    score_ax.set_xlabel("Completed scan")
-                    score_ax.set_ylabel("Score")
-                    score_ax.legend(loc="upper left")
-                    score_ax.grid()
+                    if score_ax is not None:
+                        score_ax.clear()
+                        scan_numbers = range(
+                            displayed - len(score_history) + 1, displayed + 1
+                        )
+                        score_ax.plot(
+                            scan_numbers, score_history, label="Geometric discrepancy"
+                        )
+                        score_ax.plot(
+                            scan_numbers,
+                            disagreement_history,
+                            label="Sustained disagreement",
+                        )
+                        score_ax.set_xlabel("Completed scan")
+                        score_ax.set_ylabel("Score")
+                        score_ax.legend(loc="upper left")
+                        score_ax.grid()
 
                     truth_ax.clear()
                     if ground_truth_walls is not None:
