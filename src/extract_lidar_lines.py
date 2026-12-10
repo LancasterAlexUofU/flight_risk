@@ -108,13 +108,23 @@ def _extract_cluster_lines(
     circular: bool = False,
 ) -> list[LineSegment]:
     """Split, merge, then TLS-refit one contiguous lidar cluster."""
-    index_ranges = _recursive_split(
-        points,
-        start_index=0,
-        end_index=len(points) - 1,
-        distance_threshold_m=distance_threshold_m,
-        min_points=min_points,
-    )
+    if circular:
+        # The first and last returns are neighbors. Their short, noisy chord
+        # gives split-and-merge an unstable initial direction. Start at an
+        # extremity and split the closed contour across a long chord instead.
+        first = int(np.argmax(np.linalg.norm(points - points[0], axis=1)))
+        points = np.roll(points, -first, axis=0)
+        opposite = int(np.argmax(np.linalg.norm(points - points[0], axis=1)))
+        points = np.vstack((points, points[0]))
+        index_ranges = _recursive_split(
+            points, 0, opposite, distance_threshold_m, min_points
+        ) + _recursive_split(
+            points, opposite, len(points) - 1, distance_threshold_m, min_points
+        )
+    else:
+        index_ranges = _recursive_split(
+            points, 0, len(points) - 1, distance_threshold_m, min_points
+        )
 
     if not index_ranges:
         return []

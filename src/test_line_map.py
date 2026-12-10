@@ -65,6 +65,17 @@ def _load_ground_truth(path):
     return walls
 
 
+class _NullLogFile:
+    def write(self, _value):
+        pass
+
+    def flush(self):
+        pass
+
+    def close(self):
+        pass
+
+
 def _scan_colors(value: str) -> list[str]:
     colors = [color.strip() for color in value.split(",")]
     if not colors or any(not color for color in colors):
@@ -201,6 +212,10 @@ if __name__ == "__main__":
         "--output-dir", type=Path, default=Path(__file__).resolve().parents[1] / "data"
     )
     parser.add_argument(
+        "--csv", type=Path, metavar="FILE.csv",
+        help="write per-scan diagnostics to this CSV file",
+    )
+    parser.add_argument(
         "--baseline", type=Path, help="optional baseline trained with this mapper"
     )
     parser.add_argument(
@@ -266,9 +281,7 @@ if __name__ == "__main__":
         baseline = MotionConditionedBaseline.load(args.baseline)
         print(f"Loaded motion baseline from {args.baseline}", flush=True)
 
-    log_path = output_dir / (
-        f"line_motion_baseline_{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}.csv"
-    )
+    log_path = args.csv
 
     ground_truth_path = args.ground_truth
     if ground_truth_path is None and args.replay:
@@ -286,7 +299,11 @@ if __name__ == "__main__":
     score_history = deque(maxlen=300)
     disagreement_history = deque(maxlen=300)
     navigation_path = deque(maxlen=1200)
-    log_file = log_path.open("w", newline="", encoding="utf-8")
+    log_file = (
+        log_path.open("w", newline="", encoding="utf-8")
+        if log_path
+        else _NullLogFile()
+    )
     phase_path = output_dir / "line_motion_phase.txt"
     log = csv.DictWriter(
         log_file,
@@ -325,7 +342,8 @@ if __name__ == "__main__":
     )
     log.writeheader()
     log_file.flush()
-    print(f"Writing scan motion/error data to {log_path}", flush=True)
+    if log_path:
+        print(f"Writing scan motion/error data to {log_path}", flush=True)
 
     try:
         source = (

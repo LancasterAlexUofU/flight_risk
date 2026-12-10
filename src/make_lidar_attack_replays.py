@@ -17,34 +17,50 @@ import numpy as np
 ATTACKS = ("single", "multiple", "repetitive", "white-noise")
 
 
-def _wall_ranges(angles, pose, centers, lengths, distance=2.2, jitter=0.025):
-    """Ray cast short wall segments perpendicular to route direction."""
-    pose = np.asarray(pose, dtype=float)
-    yaw = np.arctan2(pose[1][0], pose[0][0])
-    forward = np.array([np.cos(yaw), np.sin(yaw)])
-    right = np.array([-forward[1], forward[0]])
-    origin = np.asarray(pose[:2, 3], dtype=float)
-    result = np.full(len(angles), np.inf)
+def _restore_missing_bearings(angles, ranges):
+    """Estimate missed rays in older deskewed full revolutions by beam index."""
+    indices = np.arange(len(angles))
+    nominal = indices * (2 * np.pi / len(angles))
+    valid = (ranges > 0) & np.isfinite(ranges) & np.isfinite(angles)
+    if not np.any(valid):
+        return nominal
+    # Preserve measured endpoints. Interpolate the small phase difference
+    # from a uniform revolution across holes, including the 0/360 seam.
+    offset = np.angle(np.exp(1j * (angles[valid] - nominal[valid])))
+    repaired = nominal + np.interp(indices, indices[valid], offset, period=len(angles))
+    return np.where(valid, angles, repaired)
+
+
+def _synthetic_ranges(angles, attack, rng):
+    """Synthesize returns directly in the current LiDAR scan frame."""
+    angles = np.asarray(angles)
     directions = np.column_stack((np.cos(angles), np.sin(angles)))
-    world_directions = directions @ np.array([[forward[0], right[0]], [forward[1], right[1]]]).T
-    for center, length in zip(centers, lengths):
-        start = origin + forward * distance + right * center - right * length / 2
-        end = start + right * length
-        edge = end - start
-        delta = start - origin
-        cross = lambda a, b: a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
-        denom = cross(world_directions, edge)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            ray_t = cross(delta, edge) / denom
-            segment_t = cross(delta, world_directions) / denom
-        hit = (ray_t > 0.15) & (segment_t >= 0) & (segment_t <= 1)
-        result[hit] = np.minimum(result[hit], ray_t[hit])
-    rng = np.random.default_rng(0)
-    result[np.isfinite(result)] += rng.normal(0, jitter, np.isfinite(result).sum())
+    result = np.full(len(angles), np.inf)
+    if attack == "white-noise":
+        detections = rng.random(len(angles)) < 0.85
+        result[detections] = rng.uniform(0.4, 12.0, detections.sum())
+        return result
+
+    if attack == "multiple":
+        # First return from a 5 m square centered on the sensor. Every beam
+        # along its perimeter is retained so the line fitter sees four faces.
+        result[:] = 2.5 / np.max(np.abs(directions), axis=1)
+        result += rng.normal(0.0, 0.008, len(result))
+        return result
+
+    # A transverse 10 m line, 3 m in front of the sensor in its local frame.
+    # The same per-beam geometry is regenerated each scan, as a sensor spoof.
+    forward_m = 3.0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        distance = forward_m / directions[:, 0]
+        lateral = distance * directions[:, 1]
+    hit = (distance > 0) & (np.abs(lateral) <= 5.0)
+    result[hit] = distance[hit] + rng.normal(0.0, 0.015, hit.sum())
     return result
 
 
-def generate(source, destination, attack, *, context, mode="inject", seed=1):
+def generate(source, destination, attack, *, context, mode="inject", seed=1,
+             trigger_east_m=0.0, scan_rate_hz=None, trim_stationary=True):
     if source.resolve() == destination.resolve():
         raise ValueError("input and output paths must differ")
     rng = np.random.default_rng(seed)
@@ -53,30 +69,61 @@ def generate(source, destination, attack, *, context, mode="inject", seed=1):
     if not rows:
         raise ValueError("source recording has no scans")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    onset = len(rows) // 2 if context == "city" else 0
-    attack_pose = rows[onset][2]
+    route_metadata = source.parent / "route.json"
+    origin_east = 0.0
+    if route_metadata.exists():
+        metadata = json.loads(route_metadata.read_text(encoding="utf-8"))
+        origin_east = metadata.get("ekf_origin_city_ne_m", [0.0, 0.0])[1]
+        phases = source.parent / "phases.txt"
+        if scan_rate_hz is None and phases.exists() and metadata.get("route_seconds"):
+            labels = phases.read_text().splitlines()
+            if len(labels) == len(rows):
+                timed = sum(label in metadata["phase_seconds"] for label in labels)
+                if timed:
+                    scan_rate_hz = timed / metadata["route_seconds"]
+    if scan_rate_hz is None:
+        scan_rate_hz = 2152 / 360  # Nominal LD06 revolutions per second in SITL.
+    if scan_rate_hz <= 0:
+        raise ValueError("scan rate must be positive")
+    if trim_stationary:
+        start = np.asarray(rows[0][2], dtype=float)[:2, 3]
+        first_movement = next(
+            (
+                i for i, row in enumerate(rows)
+                if np.linalg.norm(np.asarray(row[2], dtype=float)[:2, 3] - start) >= 0.25
+            ),
+            0,
+        )
+        rows = rows[first_movement:]
+    if not rows:
+        raise ValueError("route contains no moving scans")
+    onset = next(
+        (
+            i for i, row in enumerate(rows)
+            if row[2][1][3] + origin_east >= trigger_east_m
+        ),
+        len(rows),
+    )
+    if onset == len(rows):
+        raise ValueError(f"route never crosses east={trigger_east_m:g} m")
     output = []
     for i, row in enumerate(rows):
         angles, ranges, pose, speed, yaw_rate = row
         angles, ranges = np.asarray(angles), np.asarray(ranges, dtype=float)
+        if i >= onset:
+            bearings = _restore_missing_bearings(angles, ranges)
         if context == "empty":
             ranges = np.zeros_like(ranges)
         if i >= onset:
-            centers, lengths = ([0.0], [1.2])
             active = True
-            if attack == "multiple":
-                centers, lengths = ([-2.0, -0.7, 0.7, 2.0], [1.1] * 4)
-            elif attack == "repetitive":
-                active = (i // max(1, len(rows) // 8)) % 2 == 0
-            elif attack == "white-noise":
-                centers, lengths = (rng.uniform(-2.5, 2.5, 6), rng.uniform(0.35, 1.1, 6))
-                active = rng.random() < 0.7
+            if attack == "repetitive":
+                active = int((i - onset) / (3 * scan_rate_hz)) % 2 == 0
             if active:
-                wall = _wall_ranges(angles, attack_pose, centers, lengths)
+                angles = bearings
+                wall = _synthetic_ranges(angles, attack, rng)
                 valid = np.isfinite(wall) & (wall <= 12)
                 if mode == "override":
                     ranges = np.zeros_like(ranges)
-                # A city alley blocker is always in the route direction.
                 if mode == "override" or context == "empty":
                     ranges[valid] = wall[valid]
                 else:
@@ -97,7 +144,12 @@ if __name__ == "__main__":
     parser.add_argument("--context", choices=("empty", "city"), required=True)
     parser.add_argument("--mode", choices=("inject", "override"), default="inject")
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument(
+        "--trigger-east", type=float, default=0.0,
+        help="city east coordinate for attack onset (default: surveyed center, 0 m)",
+    )
     args = parser.parse_args()
     count = generate(args.source, args.destination, args.attack,
-                     context=args.context, mode=args.mode, seed=args.seed)
+                     context=args.context, mode=args.mode, seed=args.seed,
+                     trigger_east_m=args.trigger_east)
     print(f"Wrote {count} scans to {args.destination}")

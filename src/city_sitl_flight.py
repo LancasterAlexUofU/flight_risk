@@ -29,7 +29,7 @@ LONGITUDE_SCALE = METERS_PER_DEG * math.cos(math.radians(LAT))
 # Each waypoint also requires arrival within 0.8 m and a two-second dwell.
 COURSES = {
     "west-east": [
-        ("start-west", 0, -18, 2, 0, 3),
+        ("start-west", 0, -26, 2, 0, 3),
         ("cross-city", 0, 18, 3, 0, 18),
         ("destination", 0, 18, 2, 0, 3),
     ],

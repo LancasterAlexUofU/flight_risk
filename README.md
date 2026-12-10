@@ -58,8 +58,9 @@ Capture a headless SITL run, then rerun the same inputs without flying again:
 
 Recordings contain one deskewed revolution, midpoint pose, speed and yaw rate
 per row. Omit `--headless` during replay to inspect the predictions visually.
-CSV diagnostics go to `data/` by default. A blank instantaneous disagreement
-means the reference walls supplied no usable evidence for that scan.
+CSV diagnostics are off by default. Add `--csv /tmp/line-map.csv` to save
+per-scan diagnostics. A blank instantaneous disagreement means the reference
+walls supplied no usable evidence for that scan.
 
 To view the saved offline static-scan example, replay the recording already in
 `data/`:
@@ -75,7 +76,7 @@ folder's `route.json` is detected automatically. For transformed attack
 recordings stored elsewhere, pass the source flight metadata explicitly:
 
 ```bash
-.venv/bin/python src/test_line_map.py --replay /tmp/flight-risk-attacks/city-single-override.gz --ground-truth /tmp/flight-risk-city-west-east/route.json
+.venv/bin/python src/test_line_map.py --replay /tmp/flight-risk-attacks-v3/city-single-override.gz --ground-truth /tmp/flight-risk-city-west-east-v3/route.json
 ```
 
 To make another example from a recording created by the capture command above,
