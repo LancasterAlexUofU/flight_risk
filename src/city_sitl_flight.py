@@ -18,6 +18,9 @@ import numpy as np
 from pymavlink import mavutil
 
 import test_line_map
+from extract_lidar_lines import extract_lidar_lines
+from line_map import LineMap, _line_metrics
+from scan_confidence import LineAssessment, points_on_line, select_line
 from test_city_sitl import city_walls
 from test_line_map import _live_scans
 
@@ -28,6 +31,14 @@ LONGITUDE_SCALE = METERS_PER_DEG * math.cos(math.radians(LAT))
 GUARDED_SPEED_MPS = 1.0
 STOP_SPEED_MPS = 0.1
 STOP_HOLD_MS = 3000
+CHECK_TURN_DEG = 25.0
+CHECK_SCANS = 3
+
+
+def write_json_atomic(path, value):
+    temp = path.with_name(path.name + '.tmp')
+    temp.write_text(json.dumps(value))
+    temp.replace(path)
 
 # phase, target north/east, speed limit, yaw rate, minimum phase seconds.
 # Each waypoint also requires arrival within 0.8 m and a two-second dwell.
@@ -108,6 +119,10 @@ def simulator_ports(pid):
 
 def capture(folder, pid):
     trim_startup = (folder / "trim-startup").exists()
+    mapper = LineMap()
+    assessment = None
+    check_samples = {}
+    check_done = set()
 
     # Every installed copy of this simulated LD06 targets port 14600. Restrict
     # only the test reader's socket; a second SITL may be sending there too.
@@ -134,6 +149,7 @@ def capture(folder, pid):
     with (
         gzip.open(folder / "scans.jsonl.gz", "xt", compresslevel=1) as out,
         (folder / "phases.txt").open("x") as labels,
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as filter_control,
         patch.object(test_line_map, "socket", transport),
         closing(_live_scans("horizontal")) as scans,
     ):
@@ -142,6 +158,90 @@ def capture(folder, pid):
             phase = (folder / "phase").read_text().strip()
             if phase == "done":
                 return
+            yaw = float(pose.rotation.as_euler('xyz')[2])
+            write_json_atomic(folder / 'pose.json', {'yaw': yaw, 'yaw_rate_rad_s': rate,
+                                                     'monotonic': time.monotonic()})
+            lines = extract_lidar_lines(angles, ranges, distance_threshold_m=0.1,
+                                        max_adjacent_gap_m=0.35)
+            # Stop learning as soon as the guard fires: an injected wall must
+            # not become its own corroborating map reference.
+            score = mapper.compare(lines, pose, angles_rad=angles, ranges_m=ranges)
+            sensor_points = ranges[:, None] * np.column_stack((np.cos(angles), np.sin(angles)))
+            if assessment is not None and (folder / 'ignore-line').exists():
+                # Reconsider suppression if this same observed span gains
+                # world-fixed support or matches an independently verified track.
+                trusted_ids = {t.id for t in mapper.tracks if t.verified_views >= 1}
+                supported_indices = {m.scan_index for m in score.matches + score.fragments
+                                     if m.wall_id in trusted_ids}
+                for i, line in enumerate(lines):
+                    angle, offset, overlap, _ = _line_metrics(assessment.anchor_sensor, line)
+                    evidence = score.scan_line_evidence[i]
+                    if (angle < math.radians(8) and offset < .25 and overlap >= .5
+                            and (i in supported_indices or evidence.supporting_views > 0)):
+                        (folder / 'ignore-line').unlink(missing_ok=True)
+                        write_json_atomic(folder / 'ignore-revoked.json',
+                                          {'reason': 'overlapping line has world-fixed support',
+                                           'scan_index': i, 'supporting_views': evidence.supporting_views})
+                        break
+            # Refresh a short-lived, simulator-only mask on the controller's
+            # packet stream. The monitor continues to see the original data.
+            masking = False
+            if assessment is not None and (folder / 'ignore-line').exists():
+                anchor_yaw = assessment.anchor_pose.rotation.as_euler('xyz')[2]
+                delta_yaw = math.atan2(math.sin(yaw-anchor_yaw), math.cos(yaw-anchor_yaw))
+                masking = abs(delta_yaw) < math.radians(5)
+            if masking:
+                a, b = assessment.anchor_sensor.start, assessment.anchor_sensor.end
+                message = f'MASK {a[0]:.6f} {a[1]:.6f} {b[0]:.6f} {b[1]:.6f}'
+            else:
+                message = 'CLEAR'
+            filter_control.sendto(message.encode('ascii'), ('127.0.0.1', 14601))
+            if phase == 'check-init' and phase not in check_done and speed < STOP_SPEED_MPS:
+                target = np.asarray(json.loads((folder / 'guard-target.json').read_text()))
+                delta = target - pose.translation[:2]
+                direction = delta / max(np.linalg.norm(delta), 1e-9)
+                world_points = sensor_points @ pose.rotation.as_matrix()[:2, :2].T
+                along = world_points @ direction
+                across = world_points @ np.array([-direction[1], direction[0]])
+                hits = (ranges > 0) & (along > 0) & (along <= min(4., np.linalg.norm(delta))) & (abs(across) <= .8)
+                selected = select_line(lines, sensor_points, hits)
+                if selected is not None:
+                    assessment = LineAssessment(lines[selected], pose)
+                write_json_atomic(folder / 'check-init.json', {
+                    'selected_line': selected,
+                    'line_count': len(lines),
+                    'anchor_yaw_rad': yaw,
+                    'anchor_line': None if selected is None else [lines[selected].start.tolist(), lines[selected].end.tolist()],
+                    'map_matches': [{'scan_index': m.scan_index, 'wall_id': m.wall_id} for m in score.matches + score.fragments],
+                    'verified_map_wall_ids': [t.id for t in mapper.tracks if t.verified_views >= 1],
+                    'evidence': [{'supporting_views': e.supporting_views, 'conflicting_views': e.conflicting_views,
+                                  'support': e.support, 'conflict': e.conflict} for e in score.scan_line_evidence],
+                })
+                check_done.add(phase)
+            if phase in ('check-left', 'check-right') and phase not in check_done:
+                request = json.loads((folder / 'check-request.json').read_text())
+                error = math.atan2(math.sin(yaw-request['yaw']), math.cos(yaw-request['yaw']))
+                if abs(error) < math.radians(4) and abs(rate) < math.radians(5) and speed < STOP_SPEED_MPS:
+                    label = phase.removeprefix('check-')
+                    verdict = assessment.observe(label, lines, pose) if assessment else 'unknown'
+                    sample = {'yaw_rad': yaw, 'yaw_error_rad': error, 'yaw_rate_rad_s': rate,
+                              'speed_mps': speed, 'vote': verdict,
+                              'hypotheses': assessment.details if assessment else {'reason': 'no associated line'},
+                              'geometric_index': assessment.index if assessment else None,
+                              'lines': [{'start': line.start.tolist(), 'end': line.end.tolist(),
+                                         'supporting_views': e.supporting_views,
+                                         'conflicting_views': e.conflicting_views,
+                                         'support': e.support, 'conflict': e.conflict}
+                                        for line, e in zip(lines, score.scan_line_evidence)]}
+                    samples = check_samples.setdefault(phase, [])
+                    samples.append(sample)
+                    if len(samples) >= CHECK_SCANS:
+                        counts = {v: sum(s['vote'] == v for s in samples) for v in ('world', 'sensor', 'unknown')}
+                        vote = next((v for v in ('world', 'sensor') if counts[v] >= 2), 'unknown')
+                        if assessment:
+                            assessment.votes[label] = vote
+                        write_json_atomic(folder / f'{phase}.json', {'samples': samples, 'vote': vote, 'counts': counts})
+                        check_done.add(phase)
             if not (folder / "receiving").exists():
                 (folder / "receiving").touch()
             target_file = folder / "guard-target.json"
@@ -150,9 +250,6 @@ def capture(folder, pid):
                 delta = target - pose.translation[:2]
                 distance = np.linalg.norm(delta)
                 if distance > 0.8:
-                    sensor_points = ranges[:, None] * np.column_stack(
-                        (np.cos(angles), np.sin(angles))
-                    )
                     points = sensor_points @ pose.rotation.as_matrix()[:2, :2].T
                     direction = delta / distance
                     along = points @ direction
@@ -162,6 +259,14 @@ def capture(folder, pid):
                         & (along <= min(4.0, distance))
                         & (abs(across) <= 0.8)
                     )
+                    # Narrow experimental suppression: only points on the
+                    # rejected sensor-relative segment, and only at the
+                    # original heading. Other hits still trigger braking.
+                    if assessment is not None and (folder / 'ignore-line').exists():
+                        yaw_error = math.atan2(math.sin(yaw-assessment.anchor_pose.rotation.as_euler('xyz')[2]),
+                                               math.cos(yaw-assessment.anchor_pose.rotation.as_euler('xyz')[2]))
+                        if abs(yaw_error) < math.radians(5):
+                            hits &= ~points_on_line(sensor_points, assessment.anchor_sensor)
                     if np.any(hits):
                         event = {
                             "obstacle_ahead_m": float(min(along[hits])),
@@ -172,6 +277,10 @@ def capture(folder, pid):
                         temp = folder / "brake.tmp"
                         temp.write_text(json.dumps(event))
                         temp.replace(folder / "brake.json")
+            # Run the guard before learning so the scan that triggered the
+            # stop cannot add its own obstacle to the reference map.
+            if not (folder / 'brake.json').exists() and assessment is None:
+                mapper.integrate(lines, pose, angles_rad=angles, ranges_m=ranges)
             if trim_startup and not moving:
                 moving = phase != "startup" and speed >= 0.25
                 if not moving:
@@ -211,7 +320,81 @@ def position(link):
     return msg
 
 
-def fly(link, folder, name):
+def verify_obstacle(link, folder, pos):
+    """Hold position in GUIDED, sample two settled headings, then restore yaw."""
+    M = mavutil.mavlink
+    result = {'decision': 'unknown', 'reason': 'incomplete check'}
+    def wait_for(path, seconds=15):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if path.exists():
+                return json.loads(path.read_text())
+            position(link)
+        raise TimeoutError(f'no settled scan for {path.name}')
+    def yaw_to(yaw):
+        command(link, M.MAV_CMD_CONDITION_YAW, math.degrees(yaw) % 360, 20, 0, 0)
+    try:
+        set_phase(folder, 'check-init')
+        initial = wait_for(folder / 'check-init.json')
+        result['initial'] = initial
+        if initial['selected_line'] is None:
+            result['reason'] = 'nearest guard return was not associated with an extracted line'
+            return result
+        start_yaw = initial['anchor_yaw_rad']
+        link.set_mode('GUIDED')
+        deadline = time.monotonic() + 10
+        while link.flightmode != 'GUIDED' and time.monotonic() < deadline:
+            pos = position(link)
+        if link.flightmode != 'GUIDED':
+            raise TimeoutError('GUIDED mode was not confirmed')
+        # Send a hold waypoint at the stopped position; yaw commands are
+        # separate so the waypoint does not override the turn.
+        link.mav.set_position_target_local_ned_send(
+            0, link.target_system, link.target_component, M.MAV_FRAME_LOCAL_NED,
+            3576, pos.x, pos.y, pos.z, 0, 0, 0, 0, 0, 0, 0, 0)
+        for label, sign in (('left', -1), ('right', 1)):
+            target_yaw = start_yaw + sign * math.radians(CHECK_TURN_DEG)
+            write_json_atomic(folder / 'check-request.json', {'yaw': target_yaw})
+            set_phase(folder, 'check-' + label)
+            yaw_to(target_yaw)
+            result[label] = wait_for(folder / ('check-' + label + '.json'))
+        left, right = result['left']['vote'], result['right']['vote']
+        result['decision'] = ('sensor_fixed_suspect' if left == right == 'sensor'
+                              else 'world_consistent' if left == right == 'world'
+                              else 'unknown')
+        world = (left == 'world') + (right == 'world')
+        sensor = (left == 'sensor') + (right == 'sensor')
+        result['geometric_index'] = (1 + world) / (2 + world + sensor)
+        result['reason'] = 'one majority vote per settled heading; index is not a probability'
+        selected = initial['selected_line']
+        verified = set(initial['verified_map_wall_ids'])
+        known_wall = any(m['scan_index'] == selected and m['wall_id'] in verified
+                         for m in initial['map_matches'])
+        prior_support = initial['evidence'][selected]['supporting_views']
+        if result['decision'] == 'sensor_fixed_suspect' and (known_wall or prior_support):
+            result['decision'] = 'unknown'
+            result['reason'] = 'pre-stop map or historical viewpoint supports this line'
+        set_phase(folder, 'check-restore')
+        yaw_to(start_yaw)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            pos = position(link)
+            current = json.loads((folder / 'pose.json').read_text())
+            if time.monotonic() - current['monotonic'] > 2:
+                continue
+            yaw = current['yaw']
+            error = math.atan2(math.sin(yaw-start_yaw), math.cos(yaw-start_yaw))
+            if (abs(error) < math.radians(4) and abs(current['yaw_rate_rad_s']) < math.radians(5)
+                    and math.hypot(pos.vx, pos.vy) < STOP_SPEED_MPS):
+                return result
+        raise TimeoutError('original heading not restored')
+    except (TimeoutError, OSError, ValueError) as exc:
+        result['decision'] = 'unknown'
+        result['reason'] = str(exc)
+        return result
+
+
+def fly(link, folder, name, suspect_action='resume'):
     M = mavutil.mavlink
     if not link.wait_heartbeat(timeout=15):
         raise TimeoutError("spawned SITL did not send a heartbeat")
@@ -253,8 +436,12 @@ def fly(link, folder, name):
     guarded = name.startswith("west-east")
     elapsed = {}
     obstacle_stopped = False
+    stopped_once = False
     brake_event = None
     max_advance = 0.0
+    check_result = None
+    first_brake_event = None
+    resumed = False
     for phase, n, e, speed, yaw_rate, minimum in COURSES[name]:
         if guarded:
             temp = folder / "target.tmp"
@@ -278,6 +465,8 @@ def fly(link, folder, name):
             new_detection = brake_event is None and (folder / "brake.json").exists()
             if new_detection:
                 brake_event = json.loads((folder / "brake.json").read_text())
+                if first_brake_event is None:
+                    first_brake_event = brake_event
             if new_detection or now - last_sent >= 500:
                 if brake_event is not None:
                     if link.flightmode != "BRAKE":
@@ -305,7 +494,7 @@ def fly(link, folder, name):
             pos = position(link)
             remaining = math.hypot(pos.x + origin[0] - n, pos.y + origin[1] - e)
             horizontal_speed = math.hypot(pos.vx, pos.vy)
-            if brake_event is not None:
+            if brake_event is not None and not resumed:
                 delta = np.array([pos.x, pos.y]) - brake_event["position_ne_m"]
                 max_advance = max(
                     max_advance, float(delta @ brake_event["direction_ne"])
@@ -319,6 +508,25 @@ def fly(link, folder, name):
                     obstacle_stop_since = pos.time_boot_ms
                 elif pos.time_boot_ms - obstacle_stop_since >= STOP_HOLD_MS:
                     obstacle_stopped = True
+                    stopped_once = True
+                    if check_result is None:
+                        check_result = verify_obstacle(link, folder, pos)
+                        pos = position(link)
+                        write_json_atomic(folder / 'confidence-check.json', check_result)
+                        if check_result['decision'] == 'sensor_fixed_suspect' and suspect_action == 'resume':
+                            (folder / 'ignore-line').touch()
+                            (folder / 'brake.json').unlink(missing_ok=True)
+                            brake_event = None
+                            obstacle_stopped = False
+                            obstacle_stop_since = None
+                            resumed = True
+                            set_phase(folder, phase)
+                            link.set_mode('GUIDED')
+                            pos = position(link)
+                            began = pos.time_boot_ms
+                            last_sent = -10000
+                            continue
+                    link.set_mode('BRAKE')
                     break
             else:
                 obstacle_stop_since = None
@@ -334,14 +542,19 @@ def fly(link, folder, name):
             ):
                 break
         else:
+            if resumed:
+                link.set_mode('BRAKE')
+                set_phase(folder, 'resume-timeout')
+                elapsed[phase] = (pos.time_boot_ms - began) / 1000
+                break
             raise TimeoutError(f"{name}/{phase} waypoint not reached")
         elapsed[phase] = (pos.time_boot_ms - began) / 1000
         if obstacle_stopped:
             set_phase(folder, "obstacle-stop")
             break
     stopping_clearance = (
-        brake_event["obstacle_ahead_m"] - max_advance
-        if brake_event is not None
+        first_brake_event["obstacle_ahead_m"] - max_advance
+        if first_brake_event is not None
         else None
     )
     return {
@@ -349,9 +562,14 @@ def fly(link, folder, name):
         "ekf_origin_city_ne_m": origin,
         "phase_seconds": elapsed,
         "route_seconds": (pos.time_boot_ms - start) / 1000,
-        "stopped_for_obstacle": obstacle_stopped,
-        "brake_event": brake_event,
-        "max_advance_after_detection_m": max_advance if brake_event else None,
+        "stopped_for_obstacle": stopped_once,
+        "brake_event": first_brake_event,
+        "confidence_check": check_result,
+        "resume_requested": resumed,
+        "reached_final_target": math.hypot(pos.x + origin[0] - COURSES[name][-1][1],
+                                            pos.y + origin[1] - COURSES[name][-1][2]) < 0.8,
+        "suppression_revoked": (folder / 'ignore-revoked.json').exists(),
+        "max_advance_after_detection_m": max_advance if first_brake_event else None,
         "stopping_clearance_m": stopping_clearance,
         "final_horizontal_speed_mps": math.hypot(pos.vx, pos.vy),
         "final_target_distance_m": math.hypot(
@@ -372,6 +590,7 @@ def record(args):
     env = dict(
         os.environ,
         SITL_OBSTACLE_MAP="city-1",
+        SITL_LD06_FILTER="1",
         FLIGHT_RISK_MAVLINK_ENDPOINT="udpin:127.0.0.1:15458",
         PYTHONDONTWRITEBYTECODE="1",
         MPLCONFIGDIR=str(folder / "mpl"),
@@ -444,7 +663,7 @@ def record(args):
                 ],
                 env=env,
             )
-            meta = fly(link, folder, args.scenario)
+            meta = fly(link, folder, args.scenario, args.suspect_action)
             set_phase(folder, "done")
             if recorder.wait(timeout=10):
                 raise RuntimeError("recorder failed")
@@ -482,6 +701,8 @@ if __name__ == "__main__":
     parser.add_argument("folder", type=Path)
     parser.add_argument("--scenario", choices=COURSES, default="inside")
     parser.add_argument("--speedup", type=float, default=1)
+    parser.add_argument('--suspect-action', choices=('resume', 'stop'), default='resume',
+                        help='after a sensor-fixed suspect verdict, request resume or remain stopped')
     parser.add_argument(
         "--lidar-attack",
         choices=("single", "box"),

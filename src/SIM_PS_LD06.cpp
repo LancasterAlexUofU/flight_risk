@@ -45,6 +45,65 @@ int raw_ld06_socket = -1;
 sockaddr_in raw_ld06_destination {};
 bool raw_ld06_bridge_initialized = false;
 
+// SITL-only experiment. The unmodified scan is still sent to the Python
+// monitor. A short-lived local command filters only the controller's copy.
+// This is not suitable for real aircraft: an injected first return may hide
+// a real object behind it.
+int filter_socket = -1;
+bool filter_initialized = false;
+bool filter_active = false;
+uint32_t filter_updated_ms = 0;
+float filter_ax, filter_ay, filter_bx, filter_by;
+
+void update_filter(uint32_t now_ms)
+{
+    if (getenv("SITL_LD06_FILTER") == nullptr) {
+        return;
+    }
+    if (!filter_initialized) {
+        filter_initialized = true;
+        filter_socket = socket(AF_INET, SOCK_DGRAM, 0);
+        sockaddr_in address {};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(14601);
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (filter_socket < 0 || bind(filter_socket, (sockaddr *)&address, sizeof(address)) < 0) {
+            fprintf(stderr, "LD06 filter control socket failed\n");
+            if (filter_socket >= 0) { close(filter_socket); }
+            filter_socket = -1;
+            return;
+        }
+    }
+    if (filter_socket < 0) { return; }
+    char message[160];
+    ssize_t count;
+    while ((count = recv(filter_socket, message, sizeof(message)-1, MSG_DONTWAIT)) > 0) {
+        message[count] = '\0';
+        float ax, ay, bx, by;
+        if (sscanf(message, "MASK %f %f %f %f", &ax, &ay, &bx, &by) == 4 &&
+            isfinite(ax) && isfinite(ay) && isfinite(bx) && isfinite(by) &&
+            hypotf(bx-ax, by-ay) >= 0.25f && hypotf(bx-ax, by-ay) <= 15.0f) {
+            filter_ax=ax; filter_ay=ay; filter_bx=bx; filter_by=by;
+            filter_updated_ms=now_ms;
+            filter_active=true;
+        } else {
+            filter_active=false;
+        }
+    }
+    if (now_ms - filter_updated_ms > 1000) { filter_active=false; }
+}
+
+bool filtered_point(float distance, float degrees)
+{
+    if (!filter_active || distance <= 0) { return false; }
+    const float angle = degrees * float(M_PI / 180.0);
+    const float x = distance * cosf(angle), y = distance * sinf(angle);
+    const float dx = filter_bx-filter_ax, dy = filter_by-filter_ay;
+    const float length2 = dx*dx + dy*dy;
+    const float t = fmaxf(0, fminf(1, ((x-filter_ax)*dx + (y-filter_ay)*dy)/length2));
+    return hypotf(x-(filter_ax+t*dx), y-(filter_ay+t*dy)) <= 0.18f;
+}
+
 void init_raw_ld06_bridge()
 {
     if (raw_ld06_bridge_initialized) {
@@ -139,6 +198,7 @@ void PS_LD06::update_output(const Location &location)
     // the driver and device only send/handle 12 readings at a time at
     // the moment
     const uint32_t sample_count = 12;
+    float measurement_angles[12];
 
     const uint32_t samples_per_second = 4500;
     const float samples_per_ms = samples_per_second / 1000.0f;
@@ -202,6 +262,7 @@ void PS_LD06::update_output(const Location &location)
     for (uint32_t i=0; i<sample_count; i++) {
         const float current_degrees_bf = fmod((last_degrees_bf + degrees_per_sample), 360.0f);
         last_degrees_bf = current_degrees_bf;
+        measurement_angles[i] = current_degrees_bf;
 
         float distance = measure_distance_at_angle_bf(location, current_degrees_bf);
         const float spoof_distance = spoof_distance_m(location, current_degrees_bf);
@@ -245,6 +306,17 @@ void PS_LD06::update_output(const Location &location)
     packet_end.crc = crc8_generic(&send_buffer[0], offset-1, 0x4D);
 
     send_raw_ld06_packet(send_buffer, offset);
+
+    update_filter(now_ms);
+    for (uint32_t i = 0; i < sample_count; i++) {
+        Measurement &measurement = *((Measurement*)&send_buffer[sizeof(PacketStart) + i*sizeof(Measurement)]);
+        const float distance = le16toh(measurement.distance) * 0.001f;
+        if (filtered_point(distance, measurement_angles[i])) {
+            measurement.distance = htole16(0);
+            measurement.confidence = 0;
+        }
+    }
+    packet_end.crc = crc8_generic(&send_buffer[0], offset-1, 0x4D);
 
     const ssize_t ret = write_to_autopilot((const char*)send_buffer, offset);
     if (ret != offset) {
