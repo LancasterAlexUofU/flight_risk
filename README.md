@@ -92,6 +92,19 @@ transmit data to a live sensor.
 
 ## City SITL flight tests
 
+The west–east SITL courses send ArduPilot a Guided waypoint. The flight harness
+requests BRAKE when LD06 reports a return within 4 m ahead and 0.8 m to either
+side of the path to the waypoint. These courses use a 1 m/s cruise speed.
+An obstacle run must hold below 0.10 m/s for three seconds and stop short of
+the first reported obstacle position. See `route.json` for the measured speed
+and estimated clearance. Replays start at the first horizontal movement.
+
+```bash
+.venv/bin/python -B src/city_sitl_flight.py --scenario west-east /tmp/city-clear
+.venv/bin/python -B src/city_sitl_flight.py --scenario west-east-obstacle /tmp/city-building
+.venv/bin/python src/test_line_map.py --replay /tmp/city-building/scans.jsonl.gz
+```
+
 These courses start a local ArduCopter process with the custom `city-1`
 LD06 ray caster. The recorder uses the live scan reader and the EKF pose from
 MAVLink. Evaluation replays the recorded inputs through the mapper. Only the

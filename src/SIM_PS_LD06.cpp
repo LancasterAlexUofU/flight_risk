@@ -30,12 +30,16 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <stdlib.h>
+#include <math.h>
 
 using namespace SITL;
 
 namespace {
 
 constexpr uint16_t RAW_LD06_UDP_PORT = 14600;
+constexpr double CITY_LAT_DEG = 51.8752066;
+constexpr double CITY_LON_DEG = 14.6487830;
 
 int raw_ld06_socket = -1;
 sockaddr_in raw_ld06_destination {};
@@ -80,6 +84,30 @@ void send_raw_ld06_packet(const uint8_t *packet, size_t packet_size)
     if (bytes_sent != static_cast<ssize_t>(packet_size)) {
         perror("Failed to forward raw LD06 packet");
     }
+}
+
+float spoof_distance_m(const Location &location, float bearing_deg)
+{
+    const char *attack = getenv("SITL_LD06_ATTACK");
+    if (attack == nullptr || attack[0] == '\0') {
+        return INFINITY;
+    }
+    const double east_m = (location.lng * 1.0e-7 - CITY_LON_DEG) *
+                          111319.49 * cos(CITY_LAT_DEG * M_PI / 180.0);
+    if (east_m < -3.0) {
+        return INFINITY;
+    }
+    const float angle = bearing_deg * (float)(M_PI / 180.0);
+    const float forward = cosf(angle);
+    const float lateral = sinf(angle);
+    if (strcmp(attack, "box") == 0) {
+        return 2.5f / MAX(fabsf(forward), fabsf(lateral));
+    }
+    if (forward <= 0.0f) {
+        return INFINITY;
+    }
+    const float distance = 3.0f / forward;
+    return fabsf(distance * lateral) <= 5.0f ? distance : INFINITY;
 }
 
 }  // namespace
@@ -176,6 +204,21 @@ void PS_LD06::update_output(const Location &location)
         last_degrees_bf = current_degrees_bf;
 
         float distance = measure_distance_at_angle_bf(location, current_degrees_bf);
+        const float spoof_distance = spoof_distance_m(location, current_degrees_bf);
+        if (isfinite(spoof_distance)) {
+            const char *attack_mode = getenv("SITL_LD06_ATTACK_MODE");
+            if (attack_mode != nullptr && strcmp(attack_mode, "override") == 0) {
+                distance = spoof_distance;
+            } else {
+                distance = MIN(distance, spoof_distance);
+            }
+        } else if (getenv("SITL_LD06_ATTACK_MODE") != nullptr &&
+                   strcmp(getenv("SITL_LD06_ATTACK_MODE"), "override") == 0 &&
+                   getenv("SITL_LD06_ATTACK") != nullptr &&
+                   location.lng * 1.0e-7 >= CITY_LON_DEG -
+                       3.0 / (111319.49 * cos(CITY_LAT_DEG * M_PI / 180.0))) {
+            distance = 0.0f;
+        }
         // ::fprintf(stderr, "SIM: %f=%fm\n", current_degrees_bf, distance);
 
         uint8_t confidence = 29; // random number; driver checks this

@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 from pymavlink import mavutil
 
 import test_line_map
@@ -24,6 +25,9 @@ from test_line_map import _live_scans
 LAT, LON = 51.8752066, 14.6487830
 METERS_PER_DEG = 111319.49
 LONGITUDE_SCALE = METERS_PER_DEG * math.cos(math.radians(LAT))
+GUARDED_SPEED_MPS = 1.0
+STOP_SPEED_MPS = 0.1
+STOP_HOLD_MS = 3000
 
 # phase, target north/east, speed limit, yaw rate, minimum phase seconds.
 # Each waypoint also requires arrival within 0.8 m and a two-second dwell.
@@ -32,6 +36,14 @@ COURSES = {
         ("start-west", 0, -26, 2, 0, 3),
         ("cross-city", 0, 18, 3, 0, 18),
         ("destination", 0, 18, 2, 0, 3),
+    ],
+    "west-east-spoof": [
+        ("start-west", 0, -26, 2, 0, 3),
+        ("cross-city", 0, 18, 3, 0, 18),
+    ],
+    "west-east-obstacle": [
+        ("start-west", 0, -26, 2, 0, 3),
+        ("approach-building", 5, -10, 3, 0, 18),
     ],
     "maneuvers": [
         ("initial", 0, 0, 2, 0, 8),
@@ -95,6 +107,8 @@ def simulator_ports(pid):
 
 
 def capture(folder, pid):
+    trim_startup = (folder / "trim-startup").exists()
+
     # Every installed copy of this simulated LD06 targets port 14600. Restrict
     # only the test reader's socket; a second SITL may be sending there too.
     class SimulatorSocket(socket.socket):
@@ -123,10 +137,45 @@ def capture(folder, pid):
         patch.object(test_line_map, "socket", transport),
         closing(_live_scans("horizontal")) as scans,
     ):
+        moving = False
         for angles, ranges, pose, speed, rate in scans:
             phase = (folder / "phase").read_text().strip()
             if phase == "done":
                 return
+            if not (folder / "receiving").exists():
+                (folder / "receiving").touch()
+            target_file = folder / "guard-target.json"
+            if target_file.exists() and not (folder / "brake.json").exists():
+                target = np.asarray(json.loads(target_file.read_text()))
+                delta = target - pose.translation[:2]
+                distance = np.linalg.norm(delta)
+                if distance > 0.8:
+                    sensor_points = ranges[:, None] * np.column_stack(
+                        (np.cos(angles), np.sin(angles))
+                    )
+                    points = sensor_points @ pose.rotation.as_matrix()[:2, :2].T
+                    direction = delta / distance
+                    along = points @ direction
+                    across = points @ np.array([-direction[1], direction[0]])
+                    hits = (
+                        (along > 0)
+                        & (along <= min(4.0, distance))
+                        & (abs(across) <= 0.8)
+                    )
+                    if np.any(hits):
+                        event = {
+                            "obstacle_ahead_m": float(min(along[hits])),
+                            "scan_speed_mps": speed,
+                            "position_ne_m": pose.translation[:2].tolist(),
+                            "direction_ne": direction.tolist(),
+                        }
+                        temp = folder / "brake.tmp"
+                        temp.write_text(json.dumps(event))
+                        temp.replace(folder / "brake.json")
+            if trim_startup and not moving:
+                moving = phase != "startup" and speed >= 0.25
+                if not moving:
+                    continue
             out.write(
                 json.dumps(
                     [
@@ -140,8 +189,6 @@ def capture(folder, pid):
                 + "\n"
             )
             labels.write(phase + "\n")
-            if not (folder / "receiving").exists():
-                (folder / "receiving").touch()
 
 
 def set_phase(folder, name):
@@ -203,50 +250,79 @@ def fly(link, folder, name):
     else:
         raise TimeoutError("takeoff or LiDAR capture failed")
     start = pos.time_boot_ms
+    guarded = name.startswith("west-east")
     elapsed = {}
+    obstacle_stopped = False
+    brake_event = None
+    max_advance = 0.0
     for phase, n, e, speed, yaw_rate, minimum in COURSES[name]:
+        if guarded:
+            temp = folder / "target.tmp"
+            temp.write_text(json.dumps([n - origin[0], e - origin[1]]))
+            temp.replace(folder / "guard-target.json")
         set_phase(folder, phase)
         print(name, phase, flush=True)
-        command(link, M.MAV_CMD_DO_CHANGE_SPEED, 1, speed, -1)
+        command(
+            link,
+            M.MAV_CMD_DO_CHANGE_SPEED,
+            1,
+            min(speed, GUARDED_SPEED_MPS) if guarded else speed,
+            -1,
+        )
         began = pos.time_boot_ms
         dwell = None
+        obstacle_stop_since = None
         last_sent = -10000
         while pos.time_boot_ms - began < (minimum + 40) * 1000:
             now = pos.time_boot_ms
-            if now - last_sent >= 500:
-                # The west-east test holds an east-facing heading while the
-                # other courses retain their original commanded yaw rate.
-                type_mask = 1528
-                yaw_target = 0.0
-                yaw_rate_target = math.radians(yaw_rate)
-                if name == "west-east":
-                    type_mask = 2552
-                    yaw_target = math.pi / 2
-                    yaw_rate_target = 0.0
-                link.mav.set_position_target_local_ned_send(
-                    0,
-                    link.target_system,
-                    link.target_component,
-                    M.MAV_FRAME_LOCAL_NED,
-                    type_mask,
-                    n - origin[0],
-                    e - origin[1],
-                    -3,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    yaw_target,
-                    yaw_rate_target,
-                )
+            new_detection = brake_event is None and (folder / "brake.json").exists()
+            if new_detection:
+                brake_event = json.loads((folder / "brake.json").read_text())
+            if new_detection or now - last_sent >= 500:
+                if brake_event is not None:
+                    if link.flightmode != "BRAKE":
+                        link.set_mode("BRAKE")
+                else:
+                    link.mav.set_position_target_local_ned_send(
+                        0,
+                        link.target_system,
+                        link.target_component,
+                        M.MAV_FRAME_LOCAL_NED,
+                        2552 if guarded else 1528,
+                        n - origin[0],
+                        e - origin[1],
+                        -3,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        math.pi / 2 if guarded else 0,
+                        math.radians(yaw_rate),
+                    )
                 last_sent = now
             pos = position(link)
+            remaining = math.hypot(pos.x + origin[0] - n, pos.y + origin[1] - e)
+            horizontal_speed = math.hypot(pos.vx, pos.vy)
+            if brake_event is not None:
+                delta = np.array([pos.x, pos.y]) - brake_event["position_ne_m"]
+                max_advance = max(
+                    max_advance, float(delta @ brake_event["direction_ne"])
+                )
             if (
-                math.hypot(pos.x + origin[0] - n, pos.y + origin[1] - e) < 0.8
-                and abs(pos.z + 3) < 0.6
+                brake_event is not None
+                and link.flightmode == "BRAKE"
+                and horizontal_speed < STOP_SPEED_MPS
             ):
+                if obstacle_stop_since is None:
+                    obstacle_stop_since = pos.time_boot_ms
+                elif pos.time_boot_ms - obstacle_stop_since >= STOP_HOLD_MS:
+                    obstacle_stopped = True
+                    break
+            else:
+                obstacle_stop_since = None
+            if brake_event is None and remaining < 0.8 and abs(pos.z + 3) < 0.6:
                 if dwell is None:
                     dwell = pos.time_boot_ms
             else:
@@ -260,11 +336,28 @@ def fly(link, folder, name):
         else:
             raise TimeoutError(f"{name}/{phase} waypoint not reached")
         elapsed[phase] = (pos.time_boot_ms - began) / 1000
+        if obstacle_stopped:
+            set_phase(folder, "obstacle-stop")
+            break
+    stopping_clearance = (
+        brake_event["obstacle_ahead_m"] - max_advance
+        if brake_event is not None
+        else None
+    )
     return {
         "scenario": name,
         "ekf_origin_city_ne_m": origin,
         "phase_seconds": elapsed,
         "route_seconds": (pos.time_boot_ms - start) / 1000,
+        "stopped_for_obstacle": obstacle_stopped,
+        "brake_event": brake_event,
+        "max_advance_after_detection_m": max_advance if brake_event else None,
+        "stopping_clearance_m": stopping_clearance,
+        "final_horizontal_speed_mps": math.hypot(pos.vx, pos.vy),
+        "final_target_distance_m": math.hypot(
+            pos.x + origin[0] - COURSES[name][-1][1],
+            pos.y + origin[1] - COURSES[name][-1][2],
+        ),
     }
 
 
@@ -283,15 +376,30 @@ def record(args):
         PYTHONDONTWRITEBYTECODE="1",
         MPLCONFIGDIR=str(folder / "mpl"),
     )
+    if args.lidar_attack:
+        env["SITL_LD06_ATTACK"] = args.lidar_attack
+        env["SITL_LD06_ATTACK_MODE"] = args.attack_mode
+    else:
+        env.pop("SITL_LD06_ATTACK", None)
+        env.pop("SITL_LD06_ATTACK_MODE", None)
     params = folder / "sensor.parm"
-    params.write_text("SERIAL5_PROTOCOL 11\nPRX1_TYPE 16\nSERIAL1_PROTOCOL 2\n")
+    params.write_text(
+        "SERIAL5_PROTOCOL 11\n"
+        "PRX1_TYPE 16\n"
+        "SERIAL1_PROTOCOL 2\n"
+        "AVOID_ENABLE 2\n"
+        "AVOID_BEHAVE 1\n"
+        "AVOID_MARGIN 2\n"
+    )
+    if args.scenario.startswith("west-east"):
+        (folder / "trim-startup").touch()
     set_phase(folder, "startup")
     home_n = COURSES[args.scenario][0][1]
     home_e = COURSES[args.scenario][0][2]
     home = (
         f"{LAT + home_n / METERS_PER_DEG:.8f},"
         f"{LON + home_e / LONGITUDE_SCALE:.8f},54.15,90"
-        if args.scenario == "west-east"
+        if args.scenario in ("west-east", "west-east-obstacle", "west-east-spoof")
         else f"{LAT + home_n / METERS_PER_DEG:.8f},{LON},54.15,0"
     )
     with (
@@ -342,10 +450,22 @@ def record(args):
                 raise RuntimeError("recorder failed")
             meta.update(
                 speedup=args.speedup,
+                lidar_attack=args.lidar_attack,
+                attack_mode=args.attack_mode if args.lidar_attack else None,
                 city_walls_m=city_walls(header).tolist(),
                 home=home,
             )
             (folder / "route.json").write_text(json.dumps(meta, indent=2) + "\n")
+            if args.scenario == "west-east" and meta["stopped_for_obstacle"]:
+                raise RuntimeError("unexpected stop on the clear course")
+            if args.scenario in ("west-east-obstacle", "west-east-spoof"):
+                if (
+                    not meta["stopped_for_obstacle"]
+                    or meta["stopping_clearance_m"] <= 0
+                ):
+                    raise RuntimeError(
+                        "did not hold a stop before the reported obstacle"
+                    )
         finally:
             for process in (recorder, sim):
                 if process is not None and process.poll() is None:
@@ -362,6 +482,17 @@ if __name__ == "__main__":
     parser.add_argument("folder", type=Path)
     parser.add_argument("--scenario", choices=COURSES, default="inside")
     parser.add_argument("--speedup", type=float, default=1)
+    parser.add_argument(
+        "--lidar-attack",
+        choices=("single", "box"),
+        help="inject a LiDAR-frame wall or box into the simulated LD06 packets",
+    )
+    parser.add_argument(
+        "--attack-mode",
+        choices=("inject", "override"),
+        default="inject",
+        help="overlay the spoof on city returns or replace those readings",
+    )
     parser.add_argument(
         "--ardupilot",
         type=Path,
